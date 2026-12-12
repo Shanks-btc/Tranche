@@ -28,6 +28,7 @@ import {
 import { fromBuilderToPlutusData, blake2b } from "@meshsdk/core-cst";
 import {
   authorizationParts,
+  cancelParts,
   claimParts,
   claimRedeemer,
   lockParts,
@@ -759,6 +760,137 @@ function findUtxoWith(utxos: UTxO[], unit: string): UTxO | undefined {
     expect(buyerDemoTotal).toBeGreaterThan(0n);
     console.log(`  buyer received ${buyerDemoTotal} remaining DEMO tokens`);
 
+    // ================================================================
+    // Step 9: Recovery — cancel before & after recoveryTime
+    // ================================================================
+    console.log("\n--- Step 9: Recovery (cancel) test ---");
+
+    const recUtxos = await provider.fetchAddressUTxOs(admin.address);
+    const recSeed = recUtxos[0];
+    const recPid = positionId(recSeed.input.txHash, recSeed.input.outputIndex);
+    const recLockName = "00" + recPid;
+    const recKeyName = "01" + recPid;
+    const recLockUnit = tranchePID + recLockName;
+    const recKeyUnit = tranchePID + recKeyName;
+
+    const recNow = await chainTime(provider);
+    const recStart = recNow;
+    const recEnd = recNow + 30_000;
+    const recRecovery = recEnd + MIN_RECOVERY_GAP_MS;
+
+    const recVesting = sortVestingBundle([
+      { policyId: demoPolicyId, assetName: demoAssetName, total: 500n },
+      { policyId: tranchePID, assetName: recLockName, total: 1n },
+    ]);
+
+    const recDatum: VestingDatum = {
+      beneficiary,
+      locker,
+      vesting: recVesting,
+      startTime: recStart,
+      endTime: recEnd,
+      recoveryTime: recRecovery,
+    };
+
+    const recSeedRef = mConStr0([
+      recSeed.input.txHash,
+      recSeed.input.outputIndex,
+    ]);
+
+    const recCreateBuilt = await builder.build(
+      [
+        spend.pubKey({ utxo: recSeed, label: "seed" }),
+        mint.plutus({
+          script: tMint,
+          redeemer: { data: mConStr0([recSeedRef]) },
+          assets: { [recLockName]: 1n, [recKeyName]: 1n },
+        }),
+        ...lockParts({
+          datum: recDatum,
+          networkId: 0,
+          minUtxoLovelace: 2_500_000n,
+        }),
+        output({
+          address: admin.address,
+          value: { [recKeyUnit]: 1n },
+          label: "key",
+        }),
+      ],
+      { payer: admin.wallet },
+    );
+    const recCreateTx = await signAndSubmit(recCreateBuilt);
+    await waitForTx(provider, recCreateTx, admin.address);
+    console.log("Step 9a: recovery position created, pid =", recPid);
+
+    // Wait until after endTime but before recoveryTime
+    await waitUntil(provider, recEnd + 2_000);
+
+    let recVestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      recLockUnit,
+    );
+    expect(recVestingUtxo, "recovery vesting UTxO").toBeDefined();
+
+    // Cancel BEFORE recoveryTime → library rejects
+    const preCancelTime = await chainTime(provider);
+    expect(preCancelTime).toBeLessThan(recRecovery);
+    await expectFailure(async () => {
+      const parts = cancelParts({
+        vestingUtxo: recVestingUtxo!,
+        datum: recDatum,
+        validFrom: preCancelTime,
+      });
+      const built = await builder.build(parts, { payer: admin.wallet });
+      await signAndSubmit(built);
+    }, "Step 9b: cancel before recoveryTime");
+
+    // Wait until after recoveryTime
+    console.log("Waiting for recoveryTime...");
+    await waitUntil(provider, recRecovery + 2_000);
+
+    recVestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      recLockUnit,
+    );
+    expect(recVestingUtxo, "recovery vesting UTxO still present").toBeDefined();
+
+    // Cancel AFTER recoveryTime → succeeds
+    const cancelRecTime = await chainTime(provider);
+    expect(cancelRecTime).toBeGreaterThanOrEqual(recRecovery);
+
+    const recCancelBuilt = await builder.build(
+      cancelParts({
+        vestingUtxo: recVestingUtxo!,
+        datum: recDatum,
+        validFrom: cancelRecTime,
+      }),
+      { payer: admin.wallet },
+    );
+    const recCancelTx = await signAndSubmit(recCancelBuilt);
+    await waitForTx(provider, recCancelTx, admin.address);
+    console.log("Step 9c: cancel after recoveryTime tx:", recCancelTx);
+
+    // Assert locker received remaining tokens + Lock token
+    const postCancel = await provider.fetchAddressUTxOs(admin.address);
+    const postCancelLock = findUtxoWith(postCancel, recLockUnit);
+    expect(postCancelLock, "locker received Lock token back").toBeDefined();
+    console.log("  locker received Lock token back");
+
+    const postCancelDemo = postCancel.reduce((acc, u) => {
+      const a = u.output.amount.find((x) => x.unit === demoUnit);
+      return acc + (a ? BigInt(a.quantity) : 0n);
+    }, 0n);
+    expect(postCancelDemo).toBeGreaterThan(0n);
+    console.log(`  locker DEMO after cancel: ${postCancelDemo}`);
+
+    // Vesting UTxO should be consumed
+    const postCancelVesting = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      recLockUnit,
+    );
+    expect(postCancelVesting).toBeUndefined();
+    console.log("  recovery position fully consumed via cancel");
+
     console.log("\n--- Devnet e2e report ---");
     console.log("Step 1: deploy (settings + register + demo token)");
     console.log("Step 2: create:", createTx);
@@ -768,5 +900,6 @@ function findUtxoWith(utxos: UTxO[], unit: string): UTxO | undefined {
     console.log("Step 6: buy:", buyTx);
     console.log("Step 7: pause→buy rejected, cancel:", cancelTx);
     console.log("Step 8: final claim + burn:", finalTx);
+    console.log("Step 9: recovery — cancel before rejected, cancel after:", recCancelTx);
   }, 600_000);
 });
