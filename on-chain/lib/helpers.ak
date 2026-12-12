@@ -4,7 +4,7 @@ use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
 }
 use contracts_library/settings/types.{SettingsDatum}
-use protocol_settings.{ProtocolSettings}
+use protocol_settings.{MarketParams, ProtocolSettings}
 
 pub const test_token_name = "hello world"
 
@@ -40,21 +40,23 @@ pub fn mock_input(output_reference: OutputReference) -> Input {
 
 /// The Settings UTxO as a reference input: the settings NFT plus ADA, with
 /// `pause_protocol` as the current value.
-pub fn mock_settings_input(pause_protocol: Bool) -> Input {
-  let current: Data = ProtocolSettings { pause_protocol }
+pub fn mock_settings_input(params: MarketParams) -> Input {
+  let current: Data = ProtocolSettings { params }
   Input {
     output_reference: mock_output_reference(9),
     output: Output {
       address: address.from_script(test_settings_policy),
       value: from_lovelace(2_000_000)
         |> add(test_settings_policy, test_settings_token_name, 1),
-      datum: InlineDatum(SettingsDatum { current, next: None, next_apply: None }),
+      datum: InlineDatum(
+        SettingsDatum { current, next: None, next_apply: None },
+      ),
       reference_script: None,
     },
   }
 }
 
 /// A transaction carrying the Settings UTxO as a reference input.
-pub fn with_settings(tx: Transaction, pause_protocol: Bool) -> Transaction {
-  Transaction { ..tx, reference_inputs: [mock_settings_input(pause_protocol)] }
+pub fn with_settings(tx: Transaction, params: MarketParams) -> Transaction {
+  Transaction { ..tx, reference_inputs: [mock_settings_input(params)] }
 }
