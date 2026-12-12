@@ -13,29 +13,44 @@ import {
   mConStr1,
   mint,
   output,
+  referenceInput,
   resolveNativeScriptHash,
   resolveScriptHash,
   spend,
   TxBuilder,
+  validity,
   YaciProvider,
   type BuiltTx,
   type NetworkInput,
   type PlutusScript,
+  type UTxO,
 } from "@meshsdk/core";
 import { fromBuilderToPlutusData, blake2b } from "@meshsdk/core-cst";
 import {
+  authorizationParts,
   claimParts,
+  claimRedeemer,
   lockParts,
   registerWithdrawalScript,
   sortVestingBundle,
+  vestingDatumToData,
+  vestingScript,
   vestingScriptAddress,
   type VestingDatum,
   type Credential,
 } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
-import { resolveNetwork, waitForTx } from "./node.js";
-import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
+import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
+import {
+  chainTime,
+  launchSettings,
+  protocolSettingsData,
+  ProtocolSettings,
+  type MarketParamsValue,
+} from "./settings.js";
+import { listingToData, tagDatum, type Listing } from "./tranche/data.js";
+import { type MarketScriptParams } from "./tranche/scripts.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -58,7 +73,7 @@ const canRun = indexerUrl !== "" && blueprint !== null;
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !blueprint) {
-  describe("Tranche spike gate on a Yaci devnet", () => {
+  describe("Tranche devnet e2e", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET", () => {
       throw new Error("Devnet is live but no blueprint — build on-chain first.");
     });
@@ -99,6 +114,22 @@ function tranchePublishScript(gapMs: number): PlutusScript {
   };
 }
 
+function marketScript(p: MarketScriptParams): PlutusScript {
+  return {
+    code: applyParamsToScript(
+      findValidator(blueprint, "market.market.spend"),
+      [
+        builtinByteString(p.tranchePolicy),
+        builtinByteString(p.settingsPolicy),
+        builtinByteString(p.settingsName),
+        integer(p.maxFeeBps),
+      ],
+      "JSON",
+    ),
+    version: LV,
+  };
+}
+
 function positionId(txHash: string, outputIndex: number): string {
   const ref = mConStr0([txHash, outputIndex]);
   const cbor = fromBuilderToPlutusData({ type: "Mesh", content: ref }).toCbor();
@@ -128,27 +159,58 @@ async function poll<T>(
   throw new Error("timed out polling");
 }
 
-(canRun ? describe : describe.skip)("Tranche spike gate on a Yaci devnet", () => {
-  it("register, create position, and claim", async () => {
+async function expectFailure(
+  fn: () => Promise<unknown>,
+  label: string,
+): Promise<void> {
+  try {
+    await fn();
+    throw new Error(`Expected failure: ${label}`);
+  } catch (e: any) {
+    if (e.message === `Expected failure: ${label}`) throw e;
+    console.log(`${label} — correctly rejected: ${e.message.slice(0, 120)}`);
+  }
+}
+
+function findUtxoWith(utxos: UTxO[], unit: string): UTxO | undefined {
+  return utxos.find((u) =>
+    u.output.amount.some((a) => a.unit === unit && BigInt(a.quantity) > 0n),
+  );
+}
+
+(canRun ? describe : describe.skip)("Tranche devnet e2e", () => {
+  it("full scenario: deploy, create, claim, list, buy, pause, final", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
 
-    const brewed = MeshWallet.brew();
-    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
-    const wallet = new MeshWallet({
-      networkId: 0,
-      fetcher: provider,
-      submitter: provider,
-      key: { type: "mnemonic", words },
-    });
-    await wallet.init();
-    const address = await wallet.getChangeAddress();
+    // --- Two wallets: admin/holder and buyer ---
+    const mkWallet = async () => {
+      const brewed = MeshWallet.brew();
+      const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+      const w = new MeshWallet({
+        networkId: 0,
+        fetcher: provider,
+        submitter: provider,
+        key: { type: "mnemonic", words },
+      });
+      await w.init();
+      return { wallet: w, words, address: await w.getChangeAddress() };
+    };
 
-    await provider.addressTopup(address, "10");
-    await provider.addressTopup(address, "10000");
-    await provider.addressTopup(address, "10000");
+    const admin = await mkWallet();
+    const buyer = await mkWallet();
+
+    await provider.addressTopup(admin.address, "10000");
+    await provider.addressTopup(admin.address, "10000");
+    await provider.addressTopup(admin.address, "10000");
+    await provider.addressTopup(buyer.address, "10000");
+    await provider.addressTopup(buyer.address, "10000");
     await poll(
-      () => provider.fetchAddressUTxOs(address),
-      (utxos) => utxos.length >= 3,
+      () => provider.fetchAddressUTxOs(admin.address),
+      (u) => u.length >= 3,
+    );
+    await poll(
+      () => provider.fetchAddressUTxOs(buyer.address),
+      (u) => u.length >= 2,
     );
 
     const network: NetworkInput = await resolveNetwork(
@@ -156,36 +218,59 @@ async function poll<T>(
         network: "preview",
         networkId: 0,
         provider: { kind: "yaci", url: indexerUrl, adminUrl },
-        mnemonic: words,
+        mnemonic: admin.words,
       },
       provider,
     );
 
-    const settingsInput = { provider, wallet, network };
-    const launch = await launchSettings({ ...settingsInput, applyDelay: 0 });
+    // ================================================================
+    // Step 1: Deploy — settings-init, register tranche, mint demo token
+    // ================================================================
+    const feeAddress = admin.address;
+    const settingsInput = { provider, wallet: admin.wallet, network };
+    const launch = await launchSettings({
+      ...settingsInput,
+      applyDelay: 0,
+      params: { paused: false, feeBps: 100, feeAddress },
+    });
     await waitForTx(provider, await signAndSubmit(launch.built));
-    const settings = new ProtocolSettings({ ...settingsInput, deployment: launch.deployment });
-    expect(await settings.read()).toEqual({ paused: false, pending: null });
-    console.log("Settings launched");
+    const settings = new ProtocolSettings({
+      ...settingsInput,
+      deployment: launch.deployment,
+    });
+    const state0 = await settings.read();
+    expect(state0.paused).toBe(false);
+    expect(state0.feeBps).toBe(100);
+    console.log("Step 1a: settings launched");
 
-    // --- S3: register tranche stake credential ---
     const tMint = trancheScript(MIN_RECOVERY_GAP_MS);
     const tPublish = tranchePublishScript(MIN_RECOVERY_GAP_MS);
-    const tranchePolicyId = resolveScriptHash(tMint.code, LV);
+    const tranchePID = resolveScriptHash(tMint.code, LV);
+    const settingsRef = settings.ref;
+
+    const marketParams: MarketScriptParams = {
+      tranchePolicy: tranchePID,
+      settingsPolicy: settingsRef.policyId,
+      settingsName: settingsRef.tokenName,
+      maxFeeBps: 10000,
+    };
+    const mScript = marketScript(marketParams);
+    const marketAddr = (await import("@meshsdk/core")).resolvePlutusScriptAddress(
+      mScript, 0,
+    );
 
     const builder = new TxBuilder({ network, provider });
+    const buyerBuilder = new TxBuilder({ network, provider });
 
     const regBuilt = await builder.build(
       [registerWithdrawalScript(tPublish)],
-      { payer: wallet },
+      { payer: admin.wallet },
     );
-    const regTx = await signAndSubmit(regBuilt);
-    await waitForTx(provider, regTx);
-    console.log("S3 registration tx:", regTx);
+    await waitForTx(provider, await signAndSubmit(regBuilt));
+    console.log("Step 1b: tranche registered");
 
-    // --- Mint demo token ---
-    const { pubKeyHash } = deserializeAddress(address);
-    const nativeScript = { type: "sig" as const, keyHash: pubKeyHash };
+    const { pubKeyHash: adminPkh } = deserializeAddress(admin.address);
+    const nativeScript = { type: "sig" as const, keyHash: adminPkh };
     const demoPolicyId = resolveNativeScriptHash(nativeScript);
     const demoAssetName = Buffer.from("DEMO").toString("hex");
     const demoUnit = demoPolicyId + demoAssetName;
@@ -197,35 +282,41 @@ async function poll<T>(
           assets: { [demoAssetName]: 1_000_000n },
         }),
         output({
-          address,
+          address: admin.address,
           value: { lovelace: 2_000_000n, [demoUnit]: 1_000_000n },
         }),
       ],
-      { payer: wallet },
+      { payer: admin.wallet },
     );
-    const mintDemoTx = await signAndSubmit(mintDemoBuilt);
-    await waitForTx(provider, mintDemoTx, address);
-    console.log("Demo token minted:", mintDemoTx);
+    await waitForTx(
+      provider,
+      await signAndSubmit(mintDemoBuilt),
+      admin.address,
+    );
+    console.log("Step 1c: demo token minted");
 
-    // --- S1: Create position (lockParts + tranche mint in one tx) ---
-    const utxos = await provider.fetchAddressUTxOs(address);
+    // ================================================================
+    // Step 2: Create a position (start ≈ now, end ≈ now + 90s)
+    // ================================================================
+    const utxos = await provider.fetchAddressUTxOs(admin.address);
     const seedUtxo = utxos[0];
-
     const pid = positionId(seedUtxo.input.txHash, seedUtxo.input.outputIndex);
-    const lockTokenName = "00" + pid;
-    const keyTokenName = "01" + pid;
+    const lockName = "00" + pid;
+    const keyName = "01" + pid;
+    const lockUnit = tranchePID + lockName;
+    const keyUnit = tranchePID + keyName;
 
     const now = await chainTime(provider);
     const startTime = now;
     const endTime = now + 90_000;
     const recoveryTime = endTime + MIN_RECOVERY_GAP_MS;
 
-    const beneficiary: Credential = { kind: "script", hash: tranchePolicyId };
-    const locker: Credential = { kind: "key", hash: pubKeyHash };
+    const beneficiary: Credential = { kind: "script", hash: tranchePID };
+    const locker: Credential = { kind: "key", hash: adminPkh };
 
-    const vesting: VestingDatum["vesting"] = sortVestingBundle([
+    const vesting = sortVestingBundle([
       { policyId: demoPolicyId, assetName: demoAssetName, total: 1000n },
-      { policyId: tranchePolicyId, assetName: lockTokenName, total: 1n },
+      { policyId: tranchePID, assetName: lockName, total: 1n },
     ]);
 
     const datum: VestingDatum = {
@@ -238,119 +329,444 @@ async function poll<T>(
     };
 
     const vestingAddr = vestingScriptAddress(0);
+    const seedRef = mConStr0([seedUtxo.input.txHash, seedUtxo.input.outputIndex]);
 
-    const seedRef = mConStr0([
-      seedUtxo.input.txHash,
-      seedUtxo.input.outputIndex,
-    ]);
+    const createBuilt = await builder.build(
+      [
+        spend.pubKey({ utxo: seedUtxo, label: "seed" }),
+        mint.plutus({
+          script: tMint,
+          redeemer: { data: mConStr0([seedRef]) },
+          assets: { [lockName]: 1n, [keyName]: 1n },
+        }),
+        ...lockParts({ datum, networkId: 0, minUtxoLovelace: 2_500_000n }),
+        output({
+          address: admin.address,
+          value: { [keyUnit]: 1n },
+          label: "key",
+        }),
+      ],
+      { payer: admin.wallet },
+    );
+    const createTx = await signAndSubmit(createBuilt);
+    await waitForTx(provider, createTx, admin.address);
+    console.log("Step 2: position created, pid =", pid);
 
-    const createParts = [
-      spend.pubKey({ utxo: seedUtxo, label: "seed" }),
-      mint.plutus({
-        script: tMint,
-        redeemer: { data: mConStr0([seedRef]) },
-        assets: { [lockTokenName]: 1n, [keyTokenName]: 1n },
+    // ================================================================
+    // Step 3: Partial claim by the holder
+    // ================================================================
+    await wait(10_000);
+
+    let vestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      lockUnit,
+    );
+    expect(vestingUtxo, "vesting UTxO with Lock").toBeDefined();
+
+    let keyUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(admin.address),
+      keyUnit,
+    );
+    expect(keyUtxo, "admin UTxO with Key").toBeDefined();
+
+    const claimValidFrom = await chainTime(provider);
+    const claimBuilt = await builder.build(
+      [
+        ...claimParts({
+          vestingUtxo: vestingUtxo!,
+          datum,
+          validFrom: claimValidFrom,
+          authorizer: { scriptCbor: tMint.code },
+          minUtxoLovelace: 2_500_000n,
+        }),
+        spend.pubKey({ utxo: keyUtxo! }),
+      ],
+      { payer: admin.wallet },
+    );
+    await claimBuilt.sign();
+    try {
+      const txJ = claimBuilt.toJSON();
+      const exUnits = txJ?.built?.redeemers?.map((r: any) => ({
+        tag: r.tag, mem: r.exUnits?.mem, steps: r.exUnits?.steps,
+      }));
+      console.log("Claim execution units:", JSON.stringify(exUnits));
+    } catch {}
+    await claimBuilt.submit();
+    const claimTx = claimBuilt.txHash;
+    await waitForTx(provider, claimTx, admin.address);
+    console.log("Step 3: partial claim tx:", claimTx);
+
+    // Post-claim assertions
+    const elapsed = BigInt(claimValidFrom - startTime);
+    const totalDuration = BigInt(endTime - startTime);
+    const vestedDemo = (1000n * elapsed) / totalDuration;
+
+    const postWallet = await provider.fetchAddressUTxOs(admin.address);
+    const walletDemo = postWallet.reduce((acc, u) => {
+      const a = u.output.amount.find((x) => x.unit === demoUnit);
+      return acc + (a ? BigInt(a.quantity) : 0n);
+    }, 0n);
+    expect(walletDemo).toBe(1_000_000n - 1000n + vestedDemo);
+    console.log(`  holder DEMO: ${walletDemo}, vested: ${vestedDemo}`);
+
+    const continuation = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      lockUnit,
+    );
+    expect(continuation, "continuation holds Lock").toBeDefined();
+    const contDemoAmt = continuation!.output.amount.find((a) => a.unit === demoUnit);
+    expect(BigInt(contDemoAmt?.quantity ?? "0")).toBe(1000n - vestedDemo);
+    console.log(`  continuation DEMO: ${contDemoAmt?.quantity}`);
+
+    // ================================================================
+    // Step 4: Claim without the Key → expect failure (T1)
+    // Buyer has no Key, so the tranche authorizer should reject
+    // ================================================================
+    vestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      lockUnit,
+    );
+    const noKeyTime = await chainTime(provider);
+    await expectFailure(async () => {
+      const built = await buyerBuilder.build(
+        [
+          ...claimParts({
+            vestingUtxo: vestingUtxo!,
+            datum,
+            validFrom: noKeyTime,
+            authorizer: { scriptCbor: tMint.code },
+            minUtxoLovelace: 2_500_000n,
+          }),
+        ],
+        { payer: buyer.wallet },
+      );
+      await signAndSubmit(built);
+    }, "Step 4: claim without Key (T1)");
+
+    // ================================================================
+    // Step 5: List on market; claim while listed fails (T8)
+    // ================================================================
+    keyUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(admin.address),
+      keyUnit,
+    );
+    expect(keyUtxo, "Key UTxO for listing").toBeDefined();
+
+    const listing: Listing = {
+      seller: { kind: "key", hash: adminPkh },
+      sellerAddress: admin.address,
+      keyName: keyName,
+      price: 5_000_000n,
+    };
+
+    const listBuilt = await builder.build(
+      [
+        spend.pubKey({ utxo: keyUtxo! }),
+        output({
+          address: marketAddr,
+          value: { [keyUnit]: 1n },
+          datum: { type: "inline", data: listingToData(listing) },
+          label: "listing",
+        }),
+      ],
+      { payer: admin.wallet },
+    );
+    const listTx = await signAndSubmit(listBuilt);
+    await waitForTx(provider, listTx);
+    console.log("Step 5a: listed, tx:", listTx);
+
+    // Claim while listed — Key is at the market, holder can't authorize
+    vestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      lockUnit,
+    );
+    const listedClaimTime = await chainTime(provider);
+    await expectFailure(async () => {
+      const anyUtxo = (await provider.fetchAddressUTxOs(admin.address))[0];
+      const built = await builder.build(
+        [
+          ...claimParts({
+            vestingUtxo: vestingUtxo!,
+            datum,
+            validFrom: listedClaimTime,
+            authorizer: { scriptCbor: tMint.code },
+            minUtxoLovelace: 2_500_000n,
+          }),
+          spend.pubKey({ utxo: anyUtxo }),
+        ],
+        { payer: admin.wallet },
+      );
+      await signAndSubmit(built);
+    }, "Step 5b: claim while listed (T8)");
+
+    // ================================================================
+    // Step 6: Buy by second wallet (fee paid)
+    // ================================================================
+    const marketUtxos = await provider.fetchAddressUTxOs(marketAddr);
+    const listingUtxo = findUtxoWith(marketUtxos, keyUnit);
+    expect(listingUtxo, "listing UTxO at market").toBeDefined();
+
+    const settingsFetch = await settings.fetch();
+    const price = listing.price;
+    const feeBps = settingsFetch.state.feeBps;
+    const fee = (price * BigInt(feeBps)) / 10_000n;
+    const tag = tagDatum(
+      listingUtxo!.input.txHash,
+      listingUtxo!.input.outputIndex,
+    );
+
+    const buyParts = [
+      spend.plutus({
+        utxo: listingUtxo!,
+        script: mScript,
+        redeemer: { data: mConStr0([]) },
+        label: "listing",
       }),
-      ...lockParts({
-        datum,
-        networkId: 0,
-        minUtxoLovelace: 2_500_000n,
+      referenceInput({ utxo: settingsFetch.utxo, label: "settings" }),
+      output({
+        address: admin.address,
+        value: { lovelace: price + fee },
+        datum: { type: "inline" as const, data: tag },
+        label: "sellerFee",
       }),
       output({
-        address,
-        value: { [tranchePolicyId + keyTokenName]: 1n },
+        address: buyer.address,
+        value: { [keyUnit]: 1n },
         label: "key",
       }),
     ];
 
-    const createBuilt = await builder.build(createParts, { payer: wallet });
-    const createTx = await signAndSubmit(createBuilt);
-    await waitForTx(provider, createTx, address);
-    console.log("S1 create tx:", createTx);
+    const buyBuilt = await buyerBuilder.build(buyParts, { payer: buyer.wallet });
+    const buyTx = await signAndSubmit(buyBuilt);
+    await waitForTx(provider, buyTx, buyer.address);
+    console.log(`Step 6: bought, tx: ${buyTx}, fee: ${fee}`);
 
-    // --- S4: Claim (claimParts + spend Key) ---
-    await wait(10_000);
-
-    const vestingUtxos = await provider.fetchAddressUTxOs(vestingAddr);
-    const vestingUtxo = vestingUtxos.find((u) =>
-      u.output.amount.some(
-        (a) => a.unit === tranchePolicyId + lockTokenName && BigInt(a.quantity) > 0n,
-      ),
+    // Verify buyer now has the Key
+    const buyerKeyUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(buyer.address),
+      keyUnit,
     );
-    expect(vestingUtxo, "vesting UTxO with Lock token").toBeDefined();
+    expect(buyerKeyUtxo, "buyer has Key after purchase").toBeDefined();
 
-    const walletUtxos = await provider.fetchAddressUTxOs(address);
-    const keyUtxo = walletUtxos.find((u) =>
-      u.output.amount.some(
-        (a) => a.unit === tranchePolicyId + keyTokenName && BigInt(a.quantity) > 0n,
-      ),
+    // Extra: second Buy of the same listing fails (UTxO consumed)
+    await expectFailure(async () => {
+      const built = await buyerBuilder.build(buyParts, { payer: buyer.wallet });
+      await signAndSubmit(built);
+    }, "Extra: second Buy of same listing fails");
+
+    // Extra: previous owner's claim after transfer fails
+    vestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      lockUnit,
     );
-    expect(keyUtxo, "wallet UTxO with Key token").toBeDefined();
+    const prevOwnerTime = await chainTime(provider);
+    await expectFailure(async () => {
+      const anyUtxo = (await provider.fetchAddressUTxOs(admin.address))[0];
+      const built = await builder.build(
+        [
+          ...claimParts({
+            vestingUtxo: vestingUtxo!,
+            datum,
+            validFrom: prevOwnerTime,
+            authorizer: { scriptCbor: tMint.code },
+            minUtxoLovelace: 2_500_000n,
+          }),
+          spend.pubKey({ utxo: anyUtxo }),
+        ],
+        { payer: admin.wallet },
+      );
+      await signAndSubmit(built);
+    }, "Extra: previous owner claim after transfer fails");
 
-    const claimValidFrom = await chainTime(provider);
+    // ================================================================
+    // Step 7: Pause → Buy of a second listing fails, Cancel works (T11)
+    // ================================================================
+    // New owner (buyer) lists the Key again
+    const buyerKey = findUtxoWith(
+      await provider.fetchAddressUTxOs(buyer.address),
+      keyUnit,
+    );
+    expect(buyerKey, "buyer Key for re-listing").toBeDefined();
 
-    const claimTxParts = [
+    const { pubKeyHash: buyerPkh } = deserializeAddress(buyer.address);
+    const listing2: Listing = {
+      seller: { kind: "key", hash: buyerPkh },
+      sellerAddress: buyer.address,
+      keyName: keyName,
+      price: 8_000_000n,
+    };
+
+    const list2Built = await buyerBuilder.build(
+      [
+        spend.pubKey({ utxo: buyerKey! }),
+        output({
+          address: marketAddr,
+          value: { [keyUnit]: 1n },
+          datum: { type: "inline", data: listingToData(listing2) },
+          label: "listing",
+        }),
+      ],
+      { payer: buyer.wallet },
+    );
+    const list2Tx = await signAndSubmit(list2Built);
+    await waitForTx(provider, list2Tx);
+    console.log("Step 7a: buyer re-listed, tx:", list2Tx);
+
+    // Pause the market (use short TTL for devnet)
+    const SHORT_TTL = 10_000;
+    const pauseNow = await chainTime(provider);
+    const pauseParams: MarketParamsValue = {
+      paused: true,
+      feeBps: 100,
+      feeAddress: admin.address,
+    };
+    const { built: proposePaused, applyAfter } = await settings.proposeParams(
+      pauseParams,
+      pauseNow,
+      SHORT_TTL,
+    );
+    await waitForTx(provider, await signAndSubmit(proposePaused));
+    await waitUntil(provider, applyAfter + 1_000);
+    const applyPaused = await settings.apply(await chainTime(provider));
+    await waitForTx(provider, await signAndSubmit(applyPaused));
+    const pausedState = await settings.read();
+    expect(pausedState.paused).toBe(true);
+    console.log("Step 7b: market paused");
+
+    // Buy while paused → fail
+    const listing2Utxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(marketAddr),
+      keyUnit,
+    );
+    expect(listing2Utxo, "listing2 UTxO at market").toBeDefined();
+
+    const settingsPaused = await settings.fetch();
+    const tag2 = tagDatum(
+      listing2Utxo!.input.txHash,
+      listing2Utxo!.input.outputIndex,
+    );
+    const fee2 = (listing2.price * BigInt(feeBps)) / 10_000n;
+
+    await expectFailure(async () => {
+      const built = await builder.build(
+        [
+          spend.plutus({
+            utxo: listing2Utxo!,
+            script: mScript,
+            redeemer: { data: mConStr0([]) },
+          }),
+          referenceInput({ utxo: settingsPaused.utxo, label: "settings" }),
+          output({
+            address: buyer.address,
+            value: { lovelace: listing2.price + fee2 },
+            datum: { type: "inline" as const, data: tag2 },
+          }),
+          output({
+            address: admin.address,
+            value: { [keyUnit]: 1n },
+          }),
+        ],
+        { payer: admin.wallet },
+      );
+      await signAndSubmit(built);
+    }, "Step 7c: Buy while paused (T11)");
+
+    // Cancel works while paused
+    const cancelBuilt = await buyerBuilder.build(
+      [
+        spend.plutus({
+          utxo: listing2Utxo!,
+          script: mScript,
+          redeemer: { data: mConStr1([]) },
+        }),
+        ...authorizationParts(listing2.seller, undefined),
+      ],
+      { payer: buyer.wallet },
+    );
+    const cancelTx = await signAndSubmit(cancelBuilt);
+    await waitForTx(provider, cancelTx, buyer.address);
+    console.log("Step 7d: cancel while paused ok, tx:", cancelTx);
+
+    // Unpause for final steps
+    const unpauseNow = await chainTime(provider);
+    const unpauseParams: MarketParamsValue = {
+      paused: false,
+      feeBps: 100,
+      feeAddress: admin.address,
+    };
+    const { built: proposeUnpause, applyAfter: unpauseApply } =
+      await settings.proposeParams(unpauseParams, unpauseNow, SHORT_TTL);
+    await waitForTx(provider, await signAndSubmit(proposeUnpause));
+    await waitUntil(provider, unpauseApply + 1_000);
+    const applyUnpause = await settings.apply(await chainTime(provider));
+    await waitForTx(provider, await signAndSubmit(applyUnpause));
+    console.log("Step 7e: market unpaused");
+
+    // ================================================================
+    // Step 8: Final claim + burn after end
+    // ================================================================
+    // Buyer now has the Key back after cancel. Wait until after endTime.
+    console.log("Waiting for vesting to end...");
+    await waitUntil(provider, endTime + 2_000);
+
+    vestingUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(vestingAddr),
+      lockUnit,
+    );
+    expect(vestingUtxo, "vesting UTxO for final claim").toBeDefined();
+
+    const finalKeyUtxo = findUtxoWith(
+      await provider.fetchAddressUTxOs(buyer.address),
+      keyUnit,
+    );
+    expect(finalKeyUtxo, "buyer Key for final claim").toBeDefined();
+
+    const finalTime = await chainTime(provider);
+    const finalClaimParts = [
       ...claimParts({
         vestingUtxo: vestingUtxo!,
         datum,
-        validFrom: claimValidFrom,
+        validFrom: finalTime,
         authorizer: { scriptCbor: tMint.code },
         minUtxoLovelace: 2_500_000n,
       }),
-      spend.pubKey({ utxo: keyUtxo! }),
+      spend.pubKey({ utxo: finalKeyUtxo! }),
+      mint.plutus({
+        script: tMint,
+        redeemer: { data: mConStr1([]) },
+        assets: { [lockName]: -1n, [keyName]: -1n },
+      }),
     ];
 
-    const claimBuilt = await builder.build(claimTxParts, { payer: wallet });
-    await claimBuilt.sign();
+    const finalBuilt = await buyerBuilder.build(finalClaimParts, {
+      payer: buyer.wallet,
+    });
+    const finalTx = await signAndSubmit(finalBuilt);
+    await waitForTx(provider, finalTx, buyer.address);
+    console.log("Step 8: final claim + burn, tx:", finalTx);
 
-    // Log execution units from the signed tx
-    try {
-      const txJson = claimBuilt.toJSON();
-      console.log("Claim tx execution units:", JSON.stringify(txJson));
-    } catch (e: any) {
-      console.log("Could not extract tx JSON:", e.message);
-    }
+    // Verify: no more vesting UTxOs with this Lock
+    const postFinal = await provider.fetchAddressUTxOs(vestingAddr);
+    expect(findUtxoWith(postFinal, lockUnit)).toBeUndefined();
+    console.log("  vesting position fully consumed");
 
-    await claimBuilt.submit();
-    const claimTxHash = claimBuilt.txHash;
-    await waitForTx(provider, claimTxHash, address);
-    console.log("S4 claim tx:", claimTxHash);
-    expect(claimTxHash).toMatch(/^[0-9a-f]{64}$/);
-
-    // --- Post-claim assertions ---
-    const elapsed = BigInt(claimValidFrom - startTime);
-    const totalDuration = BigInt(endTime - startTime);
-    const vestedDemo = (1000n * elapsed) / totalDuration;
-    console.log(`Vesting: elapsed=${elapsed}ms, total=${totalDuration}ms, vestedDemo=${vestedDemo}`);
-
-    // 1. Holder received the vested demo tokens
-    const postWalletUtxos = await provider.fetchAddressUTxOs(address);
-    const walletDemoTotal = postWalletUtxos.reduce((acc, u) => {
+    // Buyer should have the remaining DEMO tokens
+    const buyerPostFinal = await provider.fetchAddressUTxOs(buyer.address);
+    const buyerDemoTotal = buyerPostFinal.reduce((acc, u) => {
       const a = u.output.amount.find((x) => x.unit === demoUnit);
       return acc + (a ? BigInt(a.quantity) : 0n);
     }, 0n);
-    const expectedWalletDemo = 1_000_000n - 1000n + vestedDemo;
-    expect(walletDemoTotal).toBe(expectedWalletDemo);
-    console.log(`Holder DEMO after claim: ${walletDemoTotal} (expected ${expectedWalletDemo})`);
+    expect(buyerDemoTotal).toBeGreaterThan(0n);
+    console.log(`  buyer received ${buyerDemoTotal} remaining DEMO tokens`);
 
-    // 2. Continuation UTxO still holds the Lock token
-    const postVestingUtxos = await provider.fetchAddressUTxOs(vestingAddr);
-    const continuation = postVestingUtxos.find((u) =>
-      u.output.amount.some(
-        (a) => a.unit === tranchePolicyId + lockTokenName && BigInt(a.quantity) > 0n,
-      ),
-    );
-    expect(continuation, "continuation UTxO must hold the Lock token").toBeDefined();
-
-    // 3. Continuation holds the correct DEMO remainder
-    const contDemo = continuation!.output.amount.find((a) => a.unit === demoUnit);
-    const remainingDemo = contDemo ? BigInt(contDemo.quantity) : 0n;
-    expect(remainingDemo).toBe(1000n - vestedDemo);
-    console.log(`Continuation DEMO remainder: ${remainingDemo} (expected ${1000n - vestedDemo})`);
-
-    console.log("\n--- Spike gate report ---");
-    console.log("S1 (lock + mint in one tx):", createTx);
-    console.log("S3 (registration / publish handler):", regTx);
-    console.log("S4 (claim tx):", claimTxHash);
+    console.log("\n--- Devnet e2e report ---");
+    console.log("Step 1: deploy (settings + register + demo token)");
+    console.log("Step 2: create:", createTx);
+    console.log("Step 3: partial claim:", claimTx);
+    console.log("Step 4: claim without Key rejected");
+    console.log("Step 5: list:", listTx, " + claim while listed rejected");
+    console.log("Step 6: buy:", buyTx);
+    console.log("Step 7: pause→buy rejected, cancel:", cancelTx);
+    console.log("Step 8: final claim + burn:", finalTx);
   }, 600_000);
 });

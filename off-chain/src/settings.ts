@@ -139,6 +139,19 @@ function decodeOption(value: PlutusJson | undefined): PlutusJson | null {
   return constrIndex(value) === 0 ? (value?.fields?.[0] ?? null) : null;
 }
 
+function plutusJsonToData(json: PlutusJson): Data {
+  const idx = constrIndex(json);
+  if (idx !== null) {
+    return {
+      alternative: idx,
+      fields: (json.fields ?? []).map(plutusJsonToData),
+    } as unknown as Data;
+  }
+  if (json.int !== undefined) return json.int as unknown as Data;
+  if (json.bytes !== undefined) return json.bytes as unknown as Data;
+  return json as unknown as Data;
+}
+
 function decodeMarketParams(value: PlutusJson | undefined): {
   paused: boolean;
   feeBps: number;
@@ -182,8 +195,8 @@ export function decodeSettings(datumCbor: string): {
   return {
     state: { paused, feeBps, pending },
     datum: {
-      current: current as unknown as Data,
-      next: nextValue ? (nextValue as unknown as Data) : null,
+      current: plutusJsonToData(current),
+      next: nextValue ? plutusJsonToData(nextValue) : null,
       nextApply: pending ? pending.applyAfter : null,
     },
   };
@@ -239,6 +252,7 @@ export async function launchSettings(
     },
     applyAuth: { kind: "key", hash: authKeyHash },
     networkId: networkConfig(input.network).networkId === 1 ? 1 : 0,
+    minUtxoLovelace: 2_000_000n,
   });
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, deployment };
@@ -285,13 +299,14 @@ export class ProtocolSettings {
   async proposeParams(
     params: MarketParamsValue,
     now?: number,
+    ttlMs?: number,
   ): Promise<{ built: BuiltTx; applyAfter: number }> {
     const validFrom = now ?? (await chainTime(this.input.provider));
     const { utxo, datum } = await this.fetch();
     const timing = {
       validFrom,
       applyDelay: this.deployment.applyDelay,
-      ttlMs: PROPOSE_TTL_MS,
+      ttlMs: ttlMs ?? PROPOSE_TTL_MS,
     };
     const parts = proposeParts({
       ...timing,
