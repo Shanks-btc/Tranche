@@ -61,16 +61,24 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
       adminUrl: adminUrl || undefined,
     };
   } else {
+    const bfProjectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
     const apiKey = (process.env.DEMETER_API_KEY ?? "").trim();
-    if (!apiKey)
-      missing.push("DEMETER_API_KEY (or start a local devnet: INDEXER_URL)");
-    provider = {
-      kind: "blockfrost",
-      url: demeterUrl(
-        network in NETWORK_IDS ? network : "preview",
-        apiKey,
-      ),
-    };
+    if (bfProjectId) {
+      provider = { kind: "blockfrost", url: bfProjectId };
+    } else if (apiKey) {
+      provider = {
+        kind: "blockfrost",
+        url: demeterUrl(
+          network in NETWORK_IDS ? network : "preview",
+          apiKey,
+        ),
+      };
+    } else {
+      missing.push(
+        "BLOCKFROST_PROJECT_ID or DEMETER_API_KEY (or start a local devnet: INDEXER_URL)",
+      );
+      provider = { kind: "blockfrost", url: "" };
+    }
   }
 
   if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
