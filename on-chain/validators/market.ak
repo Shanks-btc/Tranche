@@ -367,3 +367,124 @@ test buy_with_shared_address_underpaid_fails() {
       |> with_settings(params),
   )
 }
+
+// B2 -------------------------------------------------------------------------
+
+test b2_rejects_non_key_token() fail {
+  let lock_name = bytearray.push(bytearray.from_int_big_endian(0, 28), 0)
+  let bad = Listing { ..m_listing(0), key_name: lock_name }
+  market.spend(
+    m_tranche,
+    test_settings_policy,
+    test_settings_token_name,
+    500,
+    Some(bad),
+    Buy,
+    m_ref(0),
+    Transaction {
+      ..placeholder,
+      inputs: [
+        Input {
+          output_reference: m_ref(0),
+          output: Output {
+            address: addr.from_script(m_market),
+            value: from_lovelace(2_000_000) |> add(m_tranche, lock_name, 1),
+            datum: InlineDatum(bad),
+            reference_script: None,
+          },
+        },
+      ],
+      outputs: [m_pay(0, 50_000_000)],
+    }
+      |> with_settings(m_params(False, 0)),
+  )
+}
+
+test b2_rejects_two_tranche_tokens() fail {
+  let extra_key = m_key(1)
+  market.spend(
+    m_tranche,
+    test_settings_policy,
+    test_settings_token_name,
+    500,
+    Some(m_listing(0)),
+    Buy,
+    m_ref(0),
+    Transaction {
+      ..placeholder,
+      inputs: [
+        Input {
+          output_reference: m_ref(0),
+          output: Output {
+            address: addr.from_script(m_market),
+            value: from_lovelace(2_000_000)
+              |> add(m_tranche, m_key(0), 1)
+              |> add(m_tranche, extra_key, 1),
+            datum: InlineDatum(m_listing(0)),
+            reference_script: None,
+          },
+        },
+      ],
+      outputs: [m_pay(0, 50_000_000)],
+    }
+      |> with_settings(m_params(False, 0)),
+  )
+}
+
+test b2_rejects_wrong_policy() fail {
+  let wrong_policy = #"ff000000000000000000000000000000000000000000000000000000"
+  market.spend(
+    m_tranche,
+    test_settings_policy,
+    test_settings_token_name,
+    500,
+    Some(m_listing(0)),
+    Buy,
+    m_ref(0),
+    Transaction {
+      ..placeholder,
+      inputs: [
+        Input {
+          output_reference: m_ref(0),
+          output: Output {
+            address: addr.from_script(m_market),
+            value: from_lovelace(2_000_000) |> add(wrong_policy, m_key(0), 1),
+            datum: InlineDatum(m_listing(0)),
+            reference_script: None,
+          },
+        },
+      ],
+      outputs: [m_pay(0, 50_000_000)],
+    }
+      |> with_settings(m_params(False, 0)),
+  )
+}
+
+// B4 -------------------------------------------------------------------------
+
+test b4_fee_to_wrong_address_fails() {
+  let fee_addr = addr.from_verification_key(
+    #"fefefefefefefefefefefefefefefefefefefefefefefefefefefefe",
+  )
+  let wrong_fee_addr = addr.from_verification_key(
+    #"abababababababababababababababababababababababababababab",
+  )
+  let params = MarketParams { paused: False, fee_bps: 100, fee_address: fee_addr }
+  let tag: Data = m_ref(0)
+  let seller_pay = m_pay(0, 50_000_000)
+  let bad_fee_pay = Output {
+    address: wrong_fee_addr,
+    value: from_lovelace(500_000),
+    datum: InlineDatum(tag),
+    reference_script: None,
+  }
+  !run_buy(
+    0,
+    Transaction {
+      ..placeholder,
+      inputs: [m_input(0)],
+      outputs: [seller_pay, bad_fee_pay],
+    }
+      |> with_settings(params),
+  )
+}

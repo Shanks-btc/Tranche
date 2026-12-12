@@ -5,9 +5,10 @@
 
 use aiken/collection/dict
 use aiken/collection/list
+use aiken/fuzz
 use cardano/address.{Address, Credential, Script, VerificationKey, from_script}
 use cardano/assets.{PolicyId, add, from_asset, from_lovelace}
-use cardano/certificate.{Certificate}
+use cardano/certificate.{Certificate, UpdateDelegateRepresentative}
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, placeholder,
 }
@@ -306,6 +307,154 @@ test create_rejects_without_seed() fail {
   run_create(Transaction { ..tx, inputs: [] })
 }
 
+// M2 -------------------------------------------------------------------------
+
+test m2_rejects_two_keys() fail {
+  let tx = t_create_tx(
+    t_vesting_out(t_datum(Script(t_policy), 100 + t_gap), ""),
+  )
+  run_create(
+    Transaction {
+      ..tx,
+      mint: from_asset(t_policy, t_lock(), 1)
+        |> add(t_policy, t_key(), 2),
+    },
+  )
+}
+
+test m2_rejects_extra_token() fail {
+  let extra_name = #"ff"
+  let tx = t_create_tx(
+    t_vesting_out(t_datum(Script(t_policy), 100 + t_gap), ""),
+  )
+  run_create(
+    Transaction {
+      ..tx,
+      mint: from_asset(t_policy, t_lock(), 1)
+        |> add(t_policy, t_key(), 1)
+        |> add(t_policy, extra_name, 1),
+    },
+  )
+}
+
+// M5 -------------------------------------------------------------------------
+
+test m5_rejects_start_equals_end() fail {
+  let bad = VestingDatum {
+    beneficiary: Script(t_policy),
+    locker: VerificationKey(
+      #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    ),
+    vesting: [
+      VestedAsset { policy: t_token, name: "TKN", total: 1_000 },
+      VestedAsset { policy: t_policy, name: t_lock(), total: 1 },
+    ],
+    start_time: 100,
+    end_time: 100,
+    recovery_time: 100 + t_gap,
+  }
+  run_create(t_create_tx(t_vesting_out(bad, "")))
+}
+
+// M6 -------------------------------------------------------------------------
+
+test m6_rejects_lock_total_not_one() fail {
+  let bad = VestingDatum {
+    ..t_datum(Script(t_policy), 100 + t_gap),
+    vesting: [
+      VestedAsset { policy: t_token, name: "TKN", total: 1_000 },
+      VestedAsset { policy: t_policy, name: t_lock(), total: 2 },
+    ],
+  }
+  run_create(t_create_tx(t_vesting_out(bad, "")))
+}
+
+test m6_rejects_second_tranche_policy_asset() fail {
+  let bad = VestingDatum {
+    ..t_datum(Script(t_policy), 100 + t_gap),
+    vesting: [
+      VestedAsset { policy: t_token, name: "TKN", total: 1_000 },
+      VestedAsset { policy: t_policy, name: t_lock(), total: 1 },
+      VestedAsset { policy: t_policy, name: "extra", total: 1 },
+    ],
+  }
+  run_create(t_create_tx(t_vesting_out(bad, "")))
+}
+
+test m6_rejects_unsorted_bundle() fail {
+  let bad = VestingDatum {
+    ..t_datum(Script(t_policy), 100 + t_gap),
+    vesting: [
+      VestedAsset { policy: t_policy, name: t_lock(), total: 1 },
+      VestedAsset { policy: t_token, name: "TKN", total: 1_000 },
+    ],
+  }
+  run_create(t_create_tx(t_vesting_out(bad, "")))
+}
+
+test m6_rejects_value_short_of_total() fail {
+  let datum = t_datum(Script(t_policy), 100 + t_gap)
+  let lock_out = Output {
+    address: from_script(t_vesting),
+    value: from_lovelace(2_000_000)
+      |> add(t_token, "TKN", 999)
+      |> add(t_policy, t_lock(), 1),
+    datum: InlineDatum(datum),
+    reference_script: None,
+  }
+  run_create(t_create_tx(lock_out))
+}
+
+test m6_rejects_extra_unlisted_token() fail {
+  let other_policy = #"bb000000000000000000000000000000000000000000000000000000"
+  let datum = t_datum(Script(t_policy), 100 + t_gap)
+  let lock_out = Output {
+    address: from_script(t_vesting),
+    value: from_lovelace(2_000_000)
+      |> add(t_token, "TKN", 1_000)
+      |> add(t_policy, t_lock(), 1)
+      |> add(other_policy, "ROGUE", 1),
+    datum: InlineDatum(datum),
+    reference_script: None,
+  }
+  run_create(t_create_tx(lock_out))
+}
+
+test m6_rejects_reference_script() fail {
+  let datum = t_datum(Script(t_policy), 100 + t_gap)
+  let lock_out = Output {
+    address: from_script(t_vesting),
+    value: from_lovelace(2_000_000)
+      |> add(t_token, "TKN", 1_000)
+      |> add(t_policy, t_lock(), 1),
+    datum: InlineDatum(datum),
+    reference_script: Some(#"deadbeef"),
+  }
+  run_create(t_create_tx(lock_out))
+}
+
+test m6_rejects_no_real_asset() fail {
+  let bad = VestingDatum {
+    beneficiary: Script(t_policy),
+    locker: VerificationKey(
+      #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    ),
+    vesting: [
+      VestedAsset { policy: t_policy, name: t_lock(), total: 1 },
+    ],
+    start_time: 0,
+    end_time: 100,
+    recovery_time: 100 + t_gap,
+  }
+  let lock_out = Output {
+    address: from_script(t_vesting),
+    value: from_lovelace(2_000_000) |> add(t_policy, t_lock(), 1),
+    datum: InlineDatum(bad),
+    reference_script: None,
+  }
+  run_create(t_create_tx(lock_out))
+}
+
 // W1 -------------------------------------------------------------------------
 
 fn t_claim_tx(key_spent: Bool, key_ref: Bool) -> Transaction {
@@ -353,6 +502,102 @@ test claim_with_key_as_reference_fails() {
   !run_withdraw(t_claim_tx(False, True))
 }
 
+test w1_two_positions_one_key_fails() fail {
+  let seed2 = OutputReference {
+    transaction_id: #"0202020202020202020202020202020202020202020202020202020202020202",
+    output_index: 0,
+  }
+  let id2 = ids.position_id(seed2)
+  let lock2 = ids.lock_name(id2)
+  let datum2 = VestingDatum {
+    beneficiary: Script(t_policy),
+    locker: VerificationKey(
+      #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    ),
+    vesting: [
+      VestedAsset { policy: t_token, name: "TKN", total: 1_000 },
+      VestedAsset { policy: t_policy, name: lock2, total: 1 },
+    ],
+    start_time: 0,
+    end_time: 100,
+    recovery_time: 100 + t_gap,
+  }
+  let vesting_in1 = Input {
+    output_reference: OutputReference { transaction_id: #"02", output_index: 0 },
+    output: t_vesting_out(t_datum(Script(t_policy), 100 + t_gap), ""),
+  }
+  let vesting_in2 = Input {
+    output_reference: OutputReference { transaction_id: #"04", output_index: 0 },
+    output: Output {
+      address: from_script(t_vesting),
+      value: from_lovelace(2_000_000)
+        |> add(t_token, "TKN", 1_000)
+        |> add(t_policy, lock2, 1),
+      datum: InlineDatum(datum2),
+      reference_script: None,
+    },
+  }
+  let key_in = Input {
+    output_reference: OutputReference { transaction_id: #"03", output_index: 0 },
+    output: Output {
+      address: t_wallet(),
+      value: from_lovelace(2_000_000) |> add(t_policy, t_key(), 1),
+      datum: NoDatum,
+      reference_script: None,
+    },
+  }
+  run_withdraw(
+    Transaction {
+      ..placeholder,
+      inputs: [vesting_in1, vesting_in2, key_in],
+    },
+  )
+}
+
+test w1_ignores_non_tranche_vesting_input() {
+  let other_policy = #"cc000000000000000000000000000000000000000000000000000000"
+  let other_datum = VestingDatum {
+    beneficiary: Script(other_policy),
+    locker: VerificationKey(
+      #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    ),
+    vesting: [
+      VestedAsset { policy: t_token, name: "TKN", total: 500 },
+    ],
+    start_time: 0,
+    end_time: 100,
+    recovery_time: 100 + t_gap,
+  }
+  let vesting_in1 = Input {
+    output_reference: OutputReference { transaction_id: #"02", output_index: 0 },
+    output: t_vesting_out(t_datum(Script(t_policy), 100 + t_gap), ""),
+  }
+  let other_vesting_in = Input {
+    output_reference: OutputReference { transaction_id: #"05", output_index: 0 },
+    output: Output {
+      address: from_script(t_vesting),
+      value: from_lovelace(2_000_000) |> add(t_token, "TKN", 500),
+      datum: InlineDatum(other_datum),
+      reference_script: None,
+    },
+  }
+  let key_in = Input {
+    output_reference: OutputReference { transaction_id: #"03", output_index: 0 },
+    output: Output {
+      address: t_wallet(),
+      value: from_lovelace(2_000_000) |> add(t_policy, t_key(), 1),
+      datum: NoDatum,
+      reference_script: None,
+    },
+  }
+  run_withdraw(
+    Transaction {
+      ..placeholder,
+      inputs: [vesting_in1, other_vesting_in, key_in],
+    },
+  )
+}
+
 // Burn -----------------------------------------------------------------------
 
 test burn_pair_ok() {
@@ -378,6 +623,47 @@ test burn_key_only_fails() fail {
   )
 }
 
+test burn_lock_only_fails() fail {
+  tranche.mint(
+    t_vesting,
+    t_gap,
+    Burn,
+    t_policy,
+    Transaction { ..placeholder, mint: from_asset(t_policy, t_lock(), -1) },
+  )
+}
+
+test burn_mismatched_pair_fails() fail {
+  let other_seed = OutputReference {
+    transaction_id: #"0202020202020202020202020202020202020202020202020202020202020202",
+    output_index: 0,
+  }
+  let other_key = ids.key_name(ids.position_id(other_seed))
+  tranche.mint(
+    t_vesting,
+    t_gap,
+    Burn,
+    t_policy,
+    Transaction {
+      ..placeholder,
+      mint: from_asset(t_policy, t_lock(), -1)
+        |> add(t_policy, other_key, -1),
+    },
+  )
+}
+
+// Publish --------------------------------------------------------------------
+
+test publish_rejects_non_register() fail {
+  tranche.publish(
+    t_vesting,
+    t_gap,
+    Void,
+    UpdateDelegateRepresentative { delegate_representative: Script(t_policy) },
+    placeholder,
+  )
+}
+
 // Library behaviour the design relies on ------------------------------------
 
 test lock_token_stays_until_end() {
@@ -387,4 +673,12 @@ test lock_token_stays_until_end() {
     100,
     99,
   ) == 0 && linear.vested_quantity(1, 0, 100, 100) == 1
+}
+
+// Property test ---------------------------------------------------------------
+
+test prop_lock_remainder_is_one(seed via fuzz.int_between(1, 999_999)) {
+  let now = seed
+  let end = 1_000_000
+  linear.vested_quantity(1, 0, end, now) == 0
 }
