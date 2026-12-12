@@ -301,10 +301,52 @@ async function poll<T>(
     ];
 
     const claimBuilt = await builder.build(claimTxParts, { payer: wallet });
-    const claimTxHash = await signAndSubmit(claimBuilt);
-    await waitForTx(provider, claimTxHash);
+    await claimBuilt.sign();
+
+    // Log execution units from the signed tx
+    try {
+      const txJson = claimBuilt.toJSON();
+      console.log("Claim tx execution units:", JSON.stringify(txJson));
+    } catch (e: any) {
+      console.log("Could not extract tx JSON:", e.message);
+    }
+
+    await claimBuilt.submit();
+    const claimTxHash = claimBuilt.txHash;
+    await waitForTx(provider, claimTxHash, address);
     console.log("S4 claim tx:", claimTxHash);
     expect(claimTxHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // --- Post-claim assertions ---
+    const elapsed = BigInt(claimValidFrom - startTime);
+    const totalDuration = BigInt(endTime - startTime);
+    const vestedDemo = (1000n * elapsed) / totalDuration;
+    console.log(`Vesting: elapsed=${elapsed}ms, total=${totalDuration}ms, vestedDemo=${vestedDemo}`);
+
+    // 1. Holder received the vested demo tokens
+    const postWalletUtxos = await provider.fetchAddressUTxOs(address);
+    const walletDemoTotal = postWalletUtxos.reduce((acc, u) => {
+      const a = u.output.amount.find((x) => x.unit === demoUnit);
+      return acc + (a ? BigInt(a.quantity) : 0n);
+    }, 0n);
+    const expectedWalletDemo = 1_000_000n - 1000n + vestedDemo;
+    expect(walletDemoTotal).toBe(expectedWalletDemo);
+    console.log(`Holder DEMO after claim: ${walletDemoTotal} (expected ${expectedWalletDemo})`);
+
+    // 2. Continuation UTxO still holds the Lock token
+    const postVestingUtxos = await provider.fetchAddressUTxOs(vestingAddr);
+    const continuation = postVestingUtxos.find((u) =>
+      u.output.amount.some(
+        (a) => a.unit === tranchePolicyId + lockTokenName && BigInt(a.quantity) > 0n,
+      ),
+    );
+    expect(continuation, "continuation UTxO must hold the Lock token").toBeDefined();
+
+    // 3. Continuation holds the correct DEMO remainder
+    const contDemo = continuation!.output.amount.find((a) => a.unit === demoUnit);
+    const remainingDemo = contDemo ? BigInt(contDemo.quantity) : 0n;
+    expect(remainingDemo).toBe(1000n - vestedDemo);
+    console.log(`Continuation DEMO remainder: ${remainingDemo} (expected ${1000n - vestedDemo})`);
 
     console.log("\n--- Spike gate report ---");
     console.log("S1 (lock + mint in one tx):", createTx);
