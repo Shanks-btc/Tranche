@@ -4,7 +4,7 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      "@blueprint": new URL("../blueprint", import.meta.url).pathname,
+      "@blueprint": new URL("./src/blueprint", import.meta.url).pathname,
     },
   },
   define: {

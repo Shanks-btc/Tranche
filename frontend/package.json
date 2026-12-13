@@ -14,7 +14,9 @@
     "@meshsdk/core": "^2.0.1",
     "buffer": "^6.0.3",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "@fontsource/inter-tight": "^5.1.1",
+    "react-router-dom": "^7.1.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
