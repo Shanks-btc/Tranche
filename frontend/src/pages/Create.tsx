@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
 import {
   TxBuilder,
   mConStr0,
@@ -9,7 +9,6 @@ import {
 import {
   lockParts,
   sortVestingBundle,
-  credentialToData,
 } from "@contracts-library/meshjs";
 import { useWallet } from "../ctx";
 import { NETWORK, NETWORK_ID, DEPLOYMENT, EXPLORER_BASE } from "../config";
@@ -17,23 +16,54 @@ import { fetchAddressUtxos, chainTime } from "../koios";
 import {
   POLICY, GAP_MS,
   trancheScript, lockName, keyName,
-  computePositionId,
+  computePositionId, assetName,
 } from "../lib";
 
+type WalletAsset = { unit: string; quantity: string; label: string };
 type TxState = "idle" | "building" | "signing" | "submitting" | "done" | "error";
 
 export default function Create() {
   const { w, busy, setBusy, showToast } = useWallet();
+  const [assets, setAssets] = useState<WalletAsset[]>([]);
+  const [selectedUnit, setSelectedUnit] = useState("lovelace");
   const [amount, setAmount] = useState("100000000");
   const [durationDays, setDurationDays] = useState("30");
   const [txState, setTxState] = useState<TxState>("idle");
   const [txHash, setTxHash] = useState("");
   const [posId, setPosId] = useState("");
 
+  const scanWallet = useCallback(async () => {
+    if (!w) return;
+    try {
+      const utxos = await fetchAddressUtxos(w.address);
+      const map = new Map<string, bigint>();
+      for (const u of utxos) {
+        for (const a of u.output.amount) {
+          const prev = map.get(a.unit) ?? 0n;
+          map.set(a.unit, prev + BigInt(a.quantity));
+        }
+      }
+      const list: WalletAsset[] = [];
+      for (const [unit, qty] of map) {
+        if (unit.startsWith(POLICY)) continue;
+        const label = unit === "lovelace"
+          ? `ADA (${(Number(qty) / 1_000_000).toFixed(2)})`
+          : `${assetName(unit.slice(56))} (${qty.toString()})`;
+        list.push({ unit, quantity: qty.toString(), label });
+      }
+      setAssets(list);
+    } catch {}
+  }, [w]);
+
+  useEffect(() => { scanWallet(); }, [scanWallet]);
+
+  const isLovelace = selectedUnit === "lovelace";
+
   const handleCreate = async () => {
     if (!w) return showToast("Connect a wallet first", "error");
-    const lovelace = BigInt(amount);
-    if (lovelace < 2_000_000n) return showToast("Minimum 2 ADA", "error");
+    const qty = BigInt(amount);
+    if (isLovelace && qty < 2_000_000n) return showToast("Minimum 2 ADA", "error");
+    if (qty <= 0n) return showToast("Amount must be positive", "error");
     const days = Number(durationDays);
     if (days < 1) return showToast("Duration must be at least 1 day", "error");
 
@@ -45,6 +75,10 @@ export default function Create() {
       const endTime = now + days * 86_400_000;
       const recoveryTime = endTime + GAP_MS;
 
+      if (recoveryTime - endTime < GAP_MS) {
+        throw new Error(`Recovery gap must be at least ${GAP_MS / 3_600_000}h after vesting ends`);
+      }
+
       const tScript = trancheScript();
 
       const myUtxos = await fetchAddressUtxos(w.address);
@@ -55,8 +89,11 @@ export default function Create() {
       const lock = lockName(pid);
       const key = keyName(pid);
 
+      const assetPolicy = isLovelace ? "" : selectedUnit.slice(0, 56);
+      const assetNameHex = isLovelace ? "" : selectedUnit.slice(56);
+
       const vesting = sortVestingBundle([
-        { policyId: "", assetName: "", total: lovelace },
+        { policyId: assetPolicy, assetName: assetNameHex, total: qty },
         { policyId: POLICY, assetName: lock, total: 1n },
       ]);
 
@@ -123,17 +160,36 @@ export default function Create() {
         <div style={{ maxWidth: 480 }}>
           <div className="card">
             <div className="form-group">
-              <label className="form-label">Amount (lovelace)</label>
+              <label className="form-label">Token</label>
+              <select
+                className="form-input"
+                value={selectedUnit}
+                onChange={(e) => setSelectedUnit(e.target.value)}
+                aria-label="Select token"
+              >
+                {assets.map((a) => (
+                  <option key={a.unit} value={a.unit}>{a.label}</option>
+                ))}
+              </select>
+              <p className="form-hint">Select a token from your wallet to vest</p>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                {isLovelace ? "Amount (lovelace)" : "Amount"}
+              </label>
               <input
                 className="form-input"
                 type="number"
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
-                min="2000000"
-                step="1000000"
-                aria-label="Amount in lovelace"
+                min={isLovelace ? "2000000" : "1"}
+                step={isLovelace ? "1000000" : "1"}
+                aria-label="Amount"
               />
-              <p className="form-hint">{(Number(amount) / 1_000_000).toFixed(2)} ADA</p>
+              {isLovelace && (
+                <p className="form-hint">{(Number(amount) / 1_000_000).toFixed(2)} ADA</p>
+              )}
             </div>
 
             <div className="form-group">
@@ -169,9 +225,7 @@ export default function Create() {
 
             {txState === "done" && (
               <div style={{ marginTop: "1rem" }}>
-                <p style={{ fontSize: "0.85rem", marginBottom: "0.5rem", fontWeight: 600 }}>
-                  Position ID
-                </p>
+                <p className="form-label" style={{ marginBottom: "0.35rem" }}>Position ID</p>
                 <p className="mono" style={{ wordBreak: "break-all", padding: "0.5rem", background: "var(--bg)", borderRadius: 6 }}>
                   {posId}
                 </p>
