@@ -13,6 +13,7 @@ import { createParts } from "./tranche/create.js";
 import { claimTrancheParts } from "./tranche/claim.js";
 import { listParts, buyParts, cancelListingParts } from "./tranche/market.js";
 import { listings } from "./tranche/query.js";
+import { decodeVestingDatum } from "./tranche/data.js";
 import { registerTrancheParts } from "./tranche/deploy.js";
 import { mintDemoTokenParts, demoTokenUnit } from "./demo-token.js";
 import {
@@ -293,10 +294,23 @@ async function claim(posId: string, gapMs: number, burn: boolean): Promise<void>
   );
   if (!keyUtxo) throw new Error("Key token not found in wallet");
 
-  // TODO: decode VestingDatum from vestingUtxo.output.plutusData
-  // For now, the claim flow needs the datum. This requires datum decoding
-  // which will be implemented when the full e2e test runs.
-  throw new Error("Claim via CLI not yet implemented - use the integration test");
+  const datum = decodeVestingDatum(vestingUtxo.output.plutusData!);
+  const now = await chainTime(provider);
+
+  const builder = new TxBuilder({ network, provider });
+  const parts = claimTrancheParts({
+    vestingUtxo,
+    datum,
+    keyUtxo,
+    validFrom: now,
+    burn,
+    gapMs,
+    positionId: posId,
+  });
+  const built = await builder.build(parts, { payer: wallet });
+  const txHash = await signAndSubmit(built);
+  await waitForTx(provider, txHash, address);
+  console.log(`${burn ? "Final claim + burn" : "Claim"}. tx: ${txHash}`);
 }
 
 // --- list ---

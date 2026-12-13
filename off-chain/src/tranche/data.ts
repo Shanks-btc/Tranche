@@ -7,6 +7,7 @@ import {
   addressToData,
   credentialToData,
   type Credential,
+  type VestingDatum,
 } from "@contracts-library/meshjs";
 
 export type Listing = {
@@ -30,6 +31,7 @@ type PlutusJson = {
   fields?: PlutusJson[];
   int?: number | bigint;
   bytes?: string;
+  list?: PlutusJson[];
 };
 
 function constrIndex(value: PlutusJson | undefined): number | null {
@@ -70,6 +72,32 @@ export function listingFromDatum(
   };
 }
 
+
+export function decodeVestingDatum(raw: string): VestingDatum {
+  let json: PlutusJson;
+  try {
+    json = deserializeDatum<PlutusJson>(raw);
+  } catch {
+    json = JSON.parse(raw) as PlutusJson;
+  }
+  const f = json.fields ?? [];
+  if (f.length < 6) throw new Error("Invalid VestingDatum: too few fields");
+  return {
+    beneficiary: decodeCredential(f[0]),
+    locker: decodeCredential(f[1]),
+    vesting: (f[2]?.list ?? (f[2]?.fields ?? [])).map((v) => {
+      const vf = v.fields ?? [];
+      return {
+        policyId: vf[0]?.bytes ?? "",
+        assetName: vf[1]?.bytes ?? "",
+        total: BigInt(vf[2]?.int ?? 0),
+      };
+    }),
+    startTime: Number(f[3]?.int ?? 0),
+    endTime: Number(f[4]?.int ?? 0),
+    recoveryTime: Number(f[5]?.int ?? 0),
+  };
+}
 
 export function tagDatum(
   txHash: string,
