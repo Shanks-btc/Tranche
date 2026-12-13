@@ -1,6 +1,4 @@
-import { Buffer } from "buffer";
-(globalThis as any).Buffer = Buffer;
-
+import "./polyfills";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
