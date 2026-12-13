@@ -6,7 +6,17 @@ export const NETWORK_ID = NETWORK === "preprod" ? 0 : 0;
 
 export const PROVIDER_KIND = (
   import.meta.env.VITE_PROVIDER ?? "koios"
+) as "koios" | "blockfrost";
+
+export const KOIOS_API_KEY = (
+  import.meta.env.VITE_KOIOS_API_KEY ?? ""
 ) as string;
+
+export const BLOCKFROST_PROJECT_ID = (
+  import.meta.env.VITE_BLOCKFROST_PROJECT_ID ?? ""
+) as string;
+
+export const EXPLORER_BASE = `https://${NETWORK}.cardanoscan.io`;
 
 export const DEPLOYMENT = {
   network: "preprod",

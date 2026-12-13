@@ -41,7 +41,7 @@ Parameters:
 - `vesting_hash: ByteArray`: the pinned hash of the linear-vesting script
   (22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1).
 - `min_recovery_gap_ms: Int`: minimum gap between `end_time` and
-  `recovery_time` (300 000 ms on preprod).
+  `recovery_time` (3 600 000 ms as deployed on preprod).
 
 #### mint handler
 
@@ -118,7 +118,8 @@ ProtocolSettings {
 }
 ```
 
-Changes go through propose + apply with a configured delay.
+Changes go through propose + apply with a configured delay (300 000 ms as
+deployed on preprod).
 
 ## Transactions
 

@@ -1,7 +1,7 @@
 {
   "name": "tranche-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard + contracts-library Settings bindings for tranche — importable as a library",
+  "description": "Off-chain transaction building for Tranche — transferable vesting infrastructure on Cardano",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
