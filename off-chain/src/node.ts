@@ -8,6 +8,7 @@ import {
   type NetworkInput,
   YaciProvider,
 } from "@meshsdk/core";
+import { KoiosProvider } from "@meshsdk/provider";
 
 import {
   chainTime,
@@ -26,7 +27,8 @@ export type { ChainProvider };
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; url: string };
+  | { kind: "blockfrost"; url: string }
+  | { kind: "koios"; network: string; token: string };
 
 export type TrancheEnv = {
   network: Network;
@@ -52,6 +54,7 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
   if (!(network in NETWORK_IDS))
     missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
 
+  const providerHint = (process.env.PROVIDER ?? "").trim().toLowerCase();
   let provider: ProviderConfig;
   if (indexerUrl) {
     const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
@@ -59,6 +62,13 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
       kind: "yaci",
       url: indexerUrl,
       adminUrl: adminUrl || undefined,
+    };
+  } else if (providerHint === "koios") {
+    const koiosKey = (process.env.KOIOS_API_KEY ?? "").trim();
+    provider = {
+      kind: "koios",
+      network: network in NETWORK_IDS ? network : "preprod",
+      token: koiosKey,
     };
   } else {
     const bfProjectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
@@ -75,7 +85,7 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
       };
     } else {
       missing.push(
-        "BLOCKFROST_PROJECT_ID or DEMETER_API_KEY (or start a local devnet: INDEXER_URL)",
+        "PROVIDER=koios, BLOCKFROST_PROJECT_ID, or DEMETER_API_KEY (or INDEXER_URL for devnet)",
       );
       provider = { kind: "blockfrost", url: "" };
     }
@@ -100,6 +110,12 @@ export function createProvider(config: ProviderConfig): ChainProvider {
     return config.adminUrl
       ? new YaciProvider(config.url, config.adminUrl)
       : new YaciProvider(config.url);
+  }
+  if (config.kind === "koios") {
+    return new KoiosProvider(
+      config.network as "preprod" | "preview" | "api",
+      config.token,
+    );
   }
   return new BlockfrostProvider(config.url);
 }
