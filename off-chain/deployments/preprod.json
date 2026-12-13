@@ -1,0 +1,43 @@
+{
+  "network": "preprod",
+  "tranche": {
+    "gapMs": 3600000,
+    "policyId": "826297350e7263958949f7e5cc07f5fffa99cae535c30c2107378bf5",
+    "rewardAddress": "stake_test17zpx99e4peex89vff8m7tnq87hll4xw2u56uxrppqumchagk9vc8j"
+  },
+  "market": {
+    "params": {
+      "tranchePolicy": "826297350e7263958949f7e5cc07f5fffa99cae535c30c2107378bf5",
+      "settingsPolicy": "a973712bd21d0ecc72fde6ee143c9348fb2d769f17d34c4f359df3c0",
+      "settingsName": "73657474696e6773",
+      "maxFeeBps": 500
+    },
+    "address": "addr_test1wzgh5gelq5w29l8rp9cj6g2dfs4yxd2x66qfwdqx0y9ag8qyqmn3m"
+  },
+  "settings": {
+    "seedUtxo": {
+      "txHash": "fac1ff96be4ab55f0a42bd2d44cf758feb6390c7fc5bfd64a517eac1b23e872d",
+      "outputIndex": 1
+    },
+    "authKeyHash": "f5f09d26b868dda32ae6ec586b9b94608a2186aff43ef1ed57b3305f",
+    "applyDelay": 300000,
+    "policyId": "a973712bd21d0ecc72fde6ee143c9348fb2d769f17d34c4f359df3c0",
+    "address": "addr_test1wz5hxuft6gwsanrjlhnwu9pujdy0kttknutaxnz0xkwl8sqlkq9c3"
+  },
+  "txIds": {
+    "fundBuyer": "cae0da0b7ff18dd6a84be3faf4e89d9cf2e13b6cf2fb12b15d1af8b84e4e85b7",
+    "settingsInit": "8e0457faea10e4c9aadeed5faa0870d05fcfea032e231bb15e9b163a86a281ed",
+    "deploy": "3d6225ebda97cb40f1cd8fa520bf0495be4a1c9eea4583abef4ffb822a92cf44",
+    "mintDemoToken": "16d9b028908cf5c050726f423d2bb0dd4f5cc835f5e3e5310cbaa7a1a4481188",
+    "create": "0c448f4d011db8adf00f9d7158071d3f4f844ce7c94ef7d2a93226c88f2efc9d",
+    "createPositionId": "57c998d0f9560aa32df2540c963a6af22cf9cbb160c245bedaaee65f",
+    "claim": "1725e3ab19f5f194d7c8aef34fb9703ac39ada91c7ded58696ea9ea0004eed58",
+    "list": "ac1ad96c49a9589e2dd7d4e08000ee614773929912b849c167592c26f096258f",
+    "buy": "25c25c46239f3e1372b5606915ed922a65e070f0760ed0f960bd5d2447304860",
+    "list2": "b1fc9adcf746b67987f89d61a39a602743cad1ef63e78018a6c6a87ec246023e",
+    "cancel": "f88f0baf670a5714ed2a593320dd30de458d07415fdd2c520568cd084dec73de",
+    "list3": "81adf59cff67a4540c65d8934b7fb44609baf540413836eb3255885459e1af27",
+    "cancelAfterUnderpaid": "816317ca1cc72d73d6765c3c718d98abe40cb48788783aaeb164c856cd3167fc",
+    "finalClaimBurn": "fa1ce041d6cea6e4428ce5fccc93f3d58f007536a9d6dee5769baed6e10e4cd1"
+  }
+}
