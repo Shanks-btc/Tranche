@@ -47,7 +47,7 @@ test: build-on-chain test-on-chain test-off-chain test-integration
 frontend:
     @echo '{{BOLD + CYAN}}▶ frontend · Vite + React{{NORMAL}}'
     cd frontend && [ -d node_modules ] || npm install
-    cd frontend && npx vite --open
+    cd frontend && npx vite
 
 clean:
     just -f on-chain/Justfile clean
