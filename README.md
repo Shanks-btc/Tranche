@@ -40,12 +40,15 @@ All smoke test flows (create, claim, list, buy, cancel, underpaid rejection, fin
 ```bash
 just build          # Build on-chain + off-chain
 just test           # Run all tests (unit + devnet e2e)
-just test-integration  # Spin up devnet, run smoke test, tear down
+just frontend       # Install deps (if needed) and start Vite dev server
+```
 
-# Frontend
-cd frontend
-npm install
-npm run dev         # http://localhost:5173
+### Environment
+
+Copy `frontend/.env.example` to `frontend/.env.local` and fill in your Koios API key (optional — the app works without one for low-traffic use).
+
+```bash
+cp frontend/.env.example frontend/.env.local
 ```
 
 ## Stack
@@ -71,3 +74,7 @@ just claim <positionId>
 just list <positionId> <priceLovelace>
 just listings
 ```
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).
