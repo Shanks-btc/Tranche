@@ -11,21 +11,14 @@ import {
   sortVestingBundle,
   credentialToData,
 } from "@contracts-library/meshjs";
-import { fromBuilderToPlutusData, blake2b } from "@meshsdk/core-cst";
-
 import { useWallet } from "../ctx";
 import { NETWORK, NETWORK_ID, DEPLOYMENT, EXPLORER_BASE } from "../config";
 import { fetchAddressUtxos, chainTime } from "../koios";
 import {
   POLICY, GAP_MS,
   trancheScript, lockName, keyName,
+  computePositionId,
 } from "../lib";
-
-function computePositionId(txHash: string, outputIndex: number): string {
-  const ref = mConStr0([txHash, outputIndex]);
-  const cbor = fromBuilderToPlutusData({ type: "Mesh", content: ref }).toCbor();
-  return blake2b.hash(cbor, 28);
-}
 
 type TxState = "idle" | "building" | "signing" | "submitting" | "done" | "error";
 

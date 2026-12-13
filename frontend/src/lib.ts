@@ -6,6 +6,7 @@ import {
   type PlutusScript,
 } from "@meshsdk/core";
 import type { VestingDatum, Credential } from "@contracts-library/meshjs";
+import blake2bInit from "blake2b";
 
 import blueprintJson from "@blueprint/plutus.json" with { type: "json" };
 import { DEPLOYMENT } from "./config";
@@ -109,6 +110,26 @@ export function formatCountdown(ms: number): string {
   if (d > 0) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
+}
+
+export function computePositionId(txHash: string, outputIndex: number): string {
+  const txBytes = Buffer.from(txHash, "hex");
+  const cbor: number[] = [];
+  cbor.push(0xd8, 0x79, 0x9f);
+  cbor.push(0x58, txBytes.length);
+  for (const b of txBytes) cbor.push(b);
+  if (outputIndex < 24) {
+    cbor.push(outputIndex);
+  } else if (outputIndex < 256) {
+    cbor.push(0x18, outputIndex);
+  } else {
+    cbor.push(0x19, (outputIndex >> 8) & 0xff, outputIndex & 0xff);
+  }
+  cbor.push(0xff);
+  const input = new Uint8Array(cbor);
+  const out = new Uint8Array(28);
+  blake2bInit(28).update(input).digest(out);
+  return Buffer.from(out).toString("hex");
 }
 
 export function assetName(hex: string): string {
