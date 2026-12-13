@@ -41,7 +41,7 @@ export type EnvResult =
   | { ok: true; env: TrancheEnv }
   | { ok: false; missing: string[] };
 
-export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult {
+export function loadEnv(envFiles = [".env.local", ".env", "../.env"]): EnvResult {
   for (const path of envFiles) {
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
@@ -112,10 +112,90 @@ export function createProvider(config: ProviderConfig): ChainProvider {
       : new YaciProvider(config.url);
   }
   if (config.kind === "koios") {
-    return new KoiosProvider(
-      config.network as "preprod" | "preview" | "api",
-      config.token,
-    );
+    const net = config.network as "preprod" | "preview" | "api";
+    const token = config.token || "";
+    const base = token
+      ? new KoiosProvider(net, token)
+      : new (KoiosProvider as any)(net);
+    const baseUrl = `https://${net}.koios.rest/api/v1`;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    (base as any).get = async (endpoint: string) => {
+      if (endpoint === "blocks/latest") {
+        const resp = await fetch(`${baseUrl}/tip`, { headers });
+        if (!resp.ok) throw new Error(`Koios tip failed: ${resp.status}`);
+        const [tip] = (await resp.json()) as any[];
+        return { time: tip.block_time, height: tip.block_height, slot: tip.abs_slot };
+      }
+      if (endpoint === "genesis") {
+        const resp = await fetch(`${baseUrl}/genesis`, { headers });
+        if (!resp.ok) throw new Error(`Koios genesis failed: ${resp.status}`);
+        const [gen] = (await resp.json()) as any[];
+        return {
+          slot_length: gen?.slotlength ?? 1,
+          epoch_length: gen?.epochlength ?? 432000,
+          network_magic: gen?.networkmagic,
+        };
+      }
+      throw new Error(`Koios: unsupported get("${endpoint}")`);
+    };
+
+    base.submitTx = async (tx: string): Promise<string> => {
+      const cbor = Buffer.from(tx, "hex");
+      const submitHeaders: Record<string, string> = {
+        "Content-Type": "application/cbor",
+      };
+      if (token) submitHeaders.Authorization = `Bearer ${token}`;
+      const resp = await fetch(`${baseUrl}/submittx`, {
+        method: "POST",
+        headers: submitHeaders,
+        body: cbor,
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Koios submitTx failed (${resp.status}): ${text}`);
+      }
+      const txHash = await resp.text();
+      return txHash.replace(/^"|"$/g, "");
+    };
+
+    const origFetch = base.fetchAddressUTxOs.bind(base);
+    base.fetchAddressUTxOs = async (address: string, asset?: string) => {
+      const result = await origFetch(address, asset);
+      if (result.length > 0) return result;
+      const body: Record<string, unknown> = { _addresses: [address] };
+      if (asset) body._asset = asset;
+      const resp = await fetch(`${baseUrl}/address_utxos`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) return [];
+      const rows = (await resp.json()) as any[];
+      return rows.map((r) => ({
+        input: { txHash: r.tx_hash, outputIndex: r.tx_index },
+        output: {
+          address: r.address,
+          amount: [
+            { unit: "lovelace", quantity: r.value },
+            ...(r.asset_list ?? []).map((a: any) => ({
+              unit: a.policy_id + a.asset_name,
+              quantity: String(a.quantity),
+            })),
+          ],
+          dataHash: r.datum_hash ?? undefined,
+          plutusData: r.inline_datum?.bytes ??
+            (r.inline_datum?.value
+              ? JSON.stringify(r.inline_datum.value)
+              : undefined),
+          scriptRef: r.reference_script ? r.reference_script.hash : undefined,
+        },
+      }));
+    };
+    return base;
   }
   return new BlockfrostProvider(config.url);
 }
