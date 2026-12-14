@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import {
   TxBuilder,
   mConStr0,
@@ -11,7 +11,7 @@ import {
   sortVestingBundle,
 } from "@contracts-library/meshjs";
 import { useWallet } from "../ctx";
-import { NETWORK, NETWORK_ID, DEPLOYMENT, EXPLORER_BASE } from "../config";
+import { NETWORK, NETWORK_ID, DEPLOYMENT } from "../config";
 import { fetchAddressUtxos, chainTime } from "../koios";
 import {
   POLICY, GAP_MS,
@@ -19,14 +19,18 @@ import {
   computePositionId, assetName,
 } from "../lib";
 
-type WalletAsset = { unit: string; quantity: string; label: string };
+const EXPLORER = "https://preprod.cexplorer.io";
+const MIN_ADA = 2;
+const FEE_BUFFER_ADA = 3;
+
+type WalletAsset = { unit: string; quantity: string; label: string; decimals: number };
 type TxState = "idle" | "building" | "signing" | "submitting" | "done" | "error";
 
 export default function Create() {
   const { w, busy, setBusy, showToast } = useWallet();
   const [assets, setAssets] = useState<WalletAsset[]>([]);
   const [selectedUnit, setSelectedUnit] = useState("lovelace");
-  const [amount, setAmount] = useState("100000000");
+  const [amountStr, setAmountStr] = useState("5");
   const [durationDays, setDurationDays] = useState("30");
   const [txState, setTxState] = useState<TxState>("idle");
   const [txHash, setTxHash] = useState("");
@@ -46,41 +50,64 @@ export default function Create() {
       const list: WalletAsset[] = [];
       for (const [unit, qty] of map) {
         if (unit.startsWith(POLICY)) continue;
-        const label = unit === "lovelace"
-          ? `ADA (${(Number(qty) / 1_000_000).toFixed(2)})`
-          : `${assetName(unit.slice(56))} (${qty.toString()})`;
-        list.push({ unit, quantity: qty.toString(), label });
+        const isAda = unit === "lovelace";
+        const decimals = isAda ? 6 : 0;
+        const display = isAda
+          ? `ADA (${(Number(qty) / 1_000_000).toFixed(2)} available)`
+          : `${assetName(unit.slice(56))} (${qty.toString()} available)`;
+        list.push({ unit, quantity: qty.toString(), label: display, decimals });
       }
-      setAssets(list);
+      const adaFirst = list.filter(a => a.unit === "lovelace");
+      const rest = list.filter(a => a.unit !== "lovelace");
+      setAssets([...adaFirst, ...rest]);
     } catch {}
   }, [w]);
 
   useEffect(() => { scanWallet(); }, [scanWallet]);
 
   const isLovelace = selectedUnit === "lovelace";
+  const selectedAsset = assets.find(a => a.unit === selectedUnit);
+  const balanceRaw = BigInt(selectedAsset?.quantity ?? "0");
+  const balanceDisplay = isLovelace ? Number(balanceRaw) / 1_000_000 : Number(balanceRaw);
+
+  const lovelaceAmount = useMemo(() => {
+    const n = parseFloat(amountStr);
+    if (isNaN(n) || n <= 0) return 0n;
+    if (isLovelace) return BigInt(Math.round(n * 1_000_000));
+    return BigInt(Math.round(n));
+  }, [amountStr, isLovelace]);
+
+  const validation = useMemo(() => {
+    const n = parseFloat(amountStr);
+    if (amountStr === "" || isNaN(n)) return { valid: false, error: "" };
+    if (n <= 0) return { valid: false, error: "Amount must be positive" };
+    if (isLovelace) {
+      if (n < MIN_ADA) return { valid: false, error: `Minimum ${MIN_ADA} ADA` };
+      if (n > balanceDisplay - FEE_BUFFER_ADA)
+        return { valid: false, error: `Exceeds balance minus ${FEE_BUFFER_ADA} ADA fee buffer` };
+    } else {
+      if (lovelaceAmount > balanceRaw) return { valid: false, error: "Exceeds balance" };
+    }
+    const days = Number(durationDays);
+    if (isNaN(days) || days < 1) return { valid: false, error: "Duration must be at least 1 day" };
+    return { valid: true, error: "" };
+  }, [amountStr, durationDays, isLovelace, balanceDisplay, balanceRaw, lovelaceAmount]);
 
   const handleCreate = async () => {
-    if (!w) return showToast("Connect a wallet first", "error");
-    const qty = BigInt(amount);
-    if (isLovelace && qty < 2_000_000n) return showToast("Minimum 2 ADA", "error");
-    if (qty <= 0n) return showToast("Amount must be positive", "error");
-    const days = Number(durationDays);
-    if (days < 1) return showToast("Duration must be at least 1 day", "error");
+    if (!w || !validation.valid) return;
+    const qty = lovelaceAmount;
+    if (qty <= 0n) return;
 
     setBusy(true);
     setTxState("building");
     try {
       const now = await chainTime();
+      const days = Number(durationDays);
       const startTime = now;
       const endTime = now + days * 86_400_000;
       const recoveryTime = endTime + GAP_MS;
 
-      if (recoveryTime - endTime < GAP_MS) {
-        throw new Error(`Recovery gap must be at least ${GAP_MS / 3_600_000}h after vesting ends`);
-      }
-
       const tScript = trancheScript();
-
       const myUtxos = await fetchAddressUtxos(w.address);
       const seed = myUtxos[0];
       if (!seed) throw new Error("No UTxOs in wallet");
@@ -141,22 +168,39 @@ export default function Create() {
       showToast("Position created!", "success");
     } catch (e: any) {
       setTxState("error");
-      showToast("Create failed: " + e.message, "error");
+      const msg = e.message ?? String(e);
+      const readable = msg.includes("InputsExhaustedError")
+        ? "Not enough funds to cover the transaction"
+        : msg.includes("user declined")
+          ? "Transaction cancelled by user"
+          : msg.length > 120 ? msg.slice(0, 120) + "..." : msg;
+      showToast(readable, "error");
     }
     setBusy(false);
   };
 
+  const isWrongNetwork = w && !w.address.startsWith("addr_test1");
+
   return (
     <div className="page container">
+      {isWrongNetwork && (
+        <div className="network-banner">
+          Wrong network detected. Please switch your wallet to preprod (testnet).
+        </div>
+      )}
+
       <h1 className="page-title">Create Vesting Position</h1>
 
       {!w && (
         <div className="card" style={{ textAlign: "center", padding: "3rem" }}>
-          Connect a wallet to create a position.
+          <p style={{ fontSize: "1.1rem", fontWeight: 500, marginBottom: "0.5rem" }}>Connect a wallet to get started</p>
+          <p style={{ fontSize: "0.875rem", color: "var(--text)" }}>
+            You'll need a Cardano wallet with some tADA on preprod.
+          </p>
         </div>
       )}
 
-      {w && (
+      {w && !isWrongNetwork && (
         <div style={{ maxWidth: 480 }}>
           <div className="card">
             <div className="form-group">
@@ -164,32 +208,36 @@ export default function Create() {
               <select
                 className="form-input"
                 value={selectedUnit}
-                onChange={(e) => setSelectedUnit(e.target.value)}
+                onChange={(e) => { setSelectedUnit(e.target.value); setAmountStr(""); }}
                 aria-label="Select token"
               >
+                {assets.length === 0 && <option value="lovelace">Loading...</option>}
                 {assets.map((a) => (
                   <option key={a.unit} value={a.unit}>{a.label}</option>
                 ))}
               </select>
-              <p className="form-hint">Select a token from your wallet to vest</p>
             </div>
 
             <div className="form-group">
               <label className="form-label">
-                {isLovelace ? "Amount (lovelace)" : "Amount"}
+                Amount {isLovelace ? "(ADA)" : ""}
               </label>
               <input
-                className="form-input"
+                className={`form-input ${validation.error ? "form-input--error" : ""}`}
                 type="number"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                min={isLovelace ? "2000000" : "1"}
-                step={isLovelace ? "1000000" : "1"}
+                value={amountStr}
+                onChange={(e) => setAmountStr(e.target.value)}
+                min={isLovelace ? "2" : "1"}
+                step={isLovelace ? "0.1" : "1"}
+                placeholder={isLovelace ? "e.g. 5.0" : "e.g. 1000"}
                 aria-label="Amount"
               />
-              {isLovelace && (
-                <p className="form-hint">{(Number(amount) / 1_000_000).toFixed(2)} ADA</p>
+              {isLovelace && amountStr && !isNaN(parseFloat(amountStr)) && (
+                <p className="form-hint">
+                  = {lovelaceAmount.toLocaleString()} lovelace
+                </p>
               )}
+              {validation.error && <p className="form-error">{validation.error}</p>}
             </div>
 
             <div className="form-group">
@@ -207,9 +255,10 @@ export default function Create() {
               </p>
             </div>
 
+            {/* Tx stepper */}
             {txState !== "idle" && (
               <div className="tx-steps">
-                <span className={`tx-step ${txState === "building" ? "tx-step--active" : txState !== "idle" && txState !== "error" ? "tx-step--done" : ""}`}>
+                <span className={`tx-step ${txState === "building" ? "tx-step--active" : ["signing", "submitting", "done"].includes(txState) ? "tx-step--done" : ""}`}>
                   Build
                 </span>
                 <span style={{ color: "var(--border)" }}>&rarr;</span>
@@ -224,15 +273,15 @@ export default function Create() {
             )}
 
             {txState === "done" && (
-              <div style={{ marginTop: "1rem" }}>
+              <div style={{ marginTop: "1rem", padding: "1rem", background: "rgba(22,80,63,0.04)", borderRadius: "var(--radius-xs)" }}>
                 <p className="form-label" style={{ marginBottom: "0.35rem" }}>Position ID</p>
                 <p className="mono" style={{ wordBreak: "break-all", padding: "0.5rem", background: "var(--bg)", borderRadius: 6 }}>
                   {posId}
                 </p>
                 {txHash && (
                   <p style={{ fontSize: "0.8rem", marginTop: "0.5rem" }}>
-                    <a href={`${EXPLORER_BASE}/transaction/${txHash}`} target="_blank" rel="noopener">
-                      View on Cardanoscan
+                    <a href={`${EXPLORER}/tx/${txHash}`} target="_blank" rel="noopener">
+                      View on cexplorer &rarr;
                     </a>
                   </p>
                 )}
@@ -242,11 +291,11 @@ export default function Create() {
             <button
               className="pill-btn pill-btn--solid"
               style={{ marginTop: "1rem", width: "100%" }}
-              disabled={busy || txState === "done"}
+              disabled={busy || txState === "done" || !validation.valid || isWrongNetwork as boolean}
               onClick={handleCreate}
               aria-label="Create vesting position"
             >
-              {busy ? "Processing..." : "Create Position"}
+              {busy ? "Processing..." : txState === "done" ? "Position Created" : "Create Position"}
             </button>
           </div>
         </div>

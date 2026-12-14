@@ -16,7 +16,7 @@ export const BLOCKFROST_PROJECT_ID = (
   import.meta.env.VITE_BLOCKFROST_PROJECT_ID ?? ""
 ) as string;
 
-export const EXPLORER_BASE = `https://${NETWORK}.cardanoscan.io`;
+export const EXPLORER_BASE = `https://preprod.cexplorer.io`;
 
 export const DEPLOYMENT = {
   network: "preprod",
@@ -52,5 +52,14 @@ export const DEPLOYMENT = {
       "a973712bd21d0ecc72fde6ee143c9348fb2d769f17d34c4f359df3c0",
     address:
       "addr_test1wz5hxuft6gwsanrjlhnwu9pujdy0kttknutaxnz0xkwl8sqlkq9c3",
+  },
+  txIds: {
+    deploy: "3d6225ebda97cb40f1cd8fa520bf0495be4a1c9eea4583abef4ffb822a92cf44",
+    create: "0c448f4d011db8adf00f9d7158071d3f4f844ce7c94ef7d2a93226c88f2efc9d",
+    claim: "1725e3ab19f5f194d7c8aef34fb9703ac39ada91c7ded58696ea9ea0004eed58",
+    list: "ac1ad96c49a9589e2dd7d4e08000ee614773929912b849c167592c26f096258f",
+    buy: "25c25c46239f3e1372b5606915ed922a65e070f0760ed0f960bd5d2447304860",
+    cancel: "f88f0baf670a5714ed2a593320dd30de458d07415fdd2c520568cd084dec73de",
+    finalClaimBurn: "fa1ce041d6cea6e4428ce5fccc93f3d58f007536a9d6dee5769baed6e10e4cd1",
   },
 } as const;

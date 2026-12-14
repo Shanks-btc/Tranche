@@ -14,7 +14,7 @@ import {
 } from "@contracts-library/meshjs";
 
 import { useWallet } from "../ctx";
-import { NETWORK, NETWORK_ID, DEPLOYMENT, EXPLORER_BASE } from "../config";
+import { NETWORK, NETWORK_ID, DEPLOYMENT } from "../config";
 import {
   fetchAddressUtxos,
   chainTime,
@@ -34,6 +34,8 @@ import {
   type PlutusJson,
 } from "../lib";
 
+const EXPLORER = "https://preprod.cexplorer.io";
+
 type ListingView = {
   positionId: string;
   price: bigint;
@@ -50,10 +52,12 @@ export default function Market() {
   const { w, busy, setBusy, showToast } = useWallet();
   const [listings, setListings] = useState<ListingView[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [feeBps, setFeeBps] = useState(100);
 
   const refresh = useCallback(async () => {
     setLoading(true);
+    setError("");
     try {
       const settings = await fetchSettingsDatum(
         DEPLOYMENT.settings.address,
@@ -122,6 +126,7 @@ export default function Market() {
       }
       setListings(views);
     } catch (e: any) {
+      setError(e.message ?? "Failed to load market");
       showToast("Failed to load market: " + e.message, "error");
     }
     setLoading(false);
@@ -177,10 +182,14 @@ export default function Market() {
       );
       await built.sign();
       await built.submit();
-      showToast("Bought: " + built.txHash, "success");
+      const hash = built.txHash ?? "";
+      showToast("Purchase successful!", "success");
+      if (hash) showToast(`Tx: ${hash.slice(0, 16)}...`, "info");
       setTimeout(refresh, 20_000);
     } catch (e: any) {
-      showToast("Buy failed: " + e.message, "error");
+      const msg = e.message ?? String(e);
+      const readable = msg.includes("user declined") ? "Transaction cancelled" : msg.length > 100 ? msg.slice(0, 100) + "..." : msg;
+      showToast("Buy failed: " + readable, "error");
     }
     setBusy(false);
   };
@@ -209,22 +218,34 @@ export default function Market() {
       );
       await built.sign();
       await built.submit();
-      showToast("Cancelled: " + built.txHash, "success");
+      showToast("Listing cancelled", "success");
       setTimeout(refresh, 20_000);
     } catch (e: any) {
-      showToast("Cancel failed: " + e.message, "error");
+      const msg = e.message ?? String(e);
+      showToast("Cancel failed: " + (msg.length > 100 ? msg.slice(0, 100) + "..." : msg), "error");
     }
     setBusy(false);
   };
 
+  const isWrongNetwork = w && !w.address.startsWith("addr_test1");
+
   return (
     <div className="page container">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem" }}>
+      {isWrongNetwork && (
+        <div className="network-banner">
+          Wrong network detected. Please switch your wallet to preprod (testnet).
+        </div>
+      )}
+
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
         <h1 className="page-title" style={{ margin: 0 }}>Market</h1>
         <button className="pill-btn" onClick={refresh} disabled={busy || loading}>
           {loading ? "Loading..." : "Refresh"}
         </button>
       </div>
+      <p style={{ fontSize: "0.85rem", color: "var(--text)", marginBottom: "1.5rem" }}>
+        Buy Key NFTs to claim vested tokens. Fee: {(feeBps / 100).toFixed(1)}% (hard cap 5%).
+      </p>
 
       {loading && (
         <div className="grid">
@@ -232,6 +253,7 @@ export default function Market() {
             <div key={i} className="card">
               <div className="skeleton" style={{ height: 20, width: "60%", marginBottom: 12 }} />
               <div className="skeleton" style={{ height: 24, width: "40%", marginBottom: 12 }} />
+              <div className="skeleton" style={{ height: 6, marginBottom: 12 }} />
               <div className="skeleton" style={{ height: 60, marginBottom: 12 }} />
               <div className="skeleton" style={{ height: 36, width: "50%" }} />
             </div>
@@ -239,10 +261,21 @@ export default function Market() {
         </div>
       )}
 
-      {!loading && (
+      {!loading && error && (
+        <div className="card" style={{ textAlign: "center", padding: "2rem", borderColor: "var(--red)" }}>
+          <p style={{ color: "var(--red)", fontWeight: 500 }}>Failed to load market</p>
+          <p style={{ fontSize: "0.85rem", color: "var(--text)", marginTop: "0.5rem" }}>{error}</p>
+          <button className="pill-btn" style={{ marginTop: "1rem" }} onClick={refresh}>Retry</button>
+        </div>
+      )}
+
+      {!loading && !error && (
         <div className="grid">
           {listings.length === 0 ? (
-            <p className="empty-state">No listings on the market.</p>
+            <div className="empty-state">
+              <p style={{ fontSize: "1.1rem", fontWeight: 500, marginBottom: "0.5rem" }}>No listings</p>
+              <p>When Key NFTs are listed for sale, they appear here.</p>
+            </div>
           ) : (
             listings.map((l) => (
               <ListingCard
@@ -286,26 +319,50 @@ function ListingCard({
   const total = listing.price + fee;
   const recoveryPassed = listing.recoveryTime != null && listing.recoveryTime <= now;
   const recoveryMs = listing.recoveryTime != null ? listing.recoveryTime - now : null;
+  const recoverySoon = recoveryMs != null && recoveryMs > 0 && recoveryMs < 7 * 86_400_000;
 
   const canBuy = connected && !isMine && !recoveryPassed && ackWarning;
 
   return (
     <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "0.5rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
         <span className="mono" style={{ color: "var(--text)" }}>
           Key {listing.positionId.slice(0, 12)}...
         </span>
-        {isMine && (
-          <span style={{ fontSize: "0.7rem", fontWeight: 600, padding: "0.15rem 0.5rem", borderRadius: 999, background: "var(--amber)", color: "var(--green-deep)" }}>
-            YOUR LISTING
-          </span>
-        )}
+        <div style={{ display: "flex", gap: "0.35rem" }}>
+          {isMine && (
+            <span style={{
+              fontSize: "0.6875rem", fontWeight: 600, padding: "0.2rem 0.6rem",
+              borderRadius: 999, background: "rgba(229,164,75,0.12)", color: "var(--amber)",
+              fontFamily: "var(--mono)", textTransform: "uppercase" as const, letterSpacing: "0.06em",
+            }}>
+              Yours
+            </span>
+          )}
+          {recoveryPassed ? (
+            <span style={{
+              fontSize: "0.6875rem", fontWeight: 600, padding: "0.2rem 0.6rem",
+              borderRadius: 999, background: "rgba(192,57,43,0.1)", color: "var(--red)",
+              fontFamily: "var(--mono)", textTransform: "uppercase" as const, letterSpacing: "0.06em",
+            }}>
+              Recovery active
+            </span>
+          ) : recoverySoon ? (
+            <span style={{
+              fontSize: "0.6875rem", fontWeight: 600, padding: "0.2rem 0.6rem",
+              borderRadius: 999, background: "rgba(229,164,75,0.12)", color: "var(--amber)",
+              fontFamily: "var(--mono)", textTransform: "uppercase" as const, letterSpacing: "0.06em",
+            }}>
+              Recovery soon
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {/* Price breakdown */}
       <div style={{ marginBottom: "0.75rem" }}>
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.85rem" }}>
-          <span>Price</span>
+          <span style={{ color: "var(--text)" }}>Price</span>
           <span style={{ fontWeight: 600, color: "var(--text-h)" }}>{formatAda(listing.price)}</span>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.85rem", color: "var(--text)" }}>
@@ -322,7 +379,7 @@ function ListingCard({
       {listing.pctVested != null && (
         <div style={{ marginBottom: "0.75rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8rem", marginBottom: "0.25rem" }}>
-            <span>Vesting progress</span>
+            <span style={{ color: "var(--text)" }}>Vesting progress</span>
             <span style={{ fontWeight: 500 }}>{formatPct(listing.pctVested)}</span>
           </div>
           <div className="progress-track">
@@ -345,14 +402,14 @@ function ListingCard({
 
       {/* Recovery warning */}
       {listing.recoveryTime != null && (
-        <div className={recoveryPassed ? "recovery-warning" : "recovery-warning"} style={recoveryPassed ? { background: "#FDE8E8", borderColor: "var(--red)" } : {}}>
-          <div className="recovery-warning__title" style={recoveryPassed ? { color: "var(--red)" } : {}}>
+        <div className={`recovery-warning ${recoveryPassed ? "recovery-warning--danger" : ""}`}>
+          <div className="recovery-warning__title">
             {recoveryPassed ? "RECOVERY PERIOD ACTIVE" : "RECOVERY WARNING"}
           </div>
-          <div className="recovery-warning__text" style={recoveryPassed ? { color: "#7A1B1B" } : {}}>
+          <div className="recovery-warning__text">
             {recoveryPassed
               ? "The original locker can cancel and reclaim the remaining tokens at any time. This listing cannot be safely purchased."
-              : `The original locker can cancel and reclaim the remaining tokens after ${new Date(listing.recoveryTime).toLocaleString()} (${formatCountdown(recoveryMs!)} from now). After this date the position may be unrecoverable.`}
+              : `The original locker can reclaim tokens after ${new Date(listing.recoveryTime).toLocaleString()} (${formatCountdown(recoveryMs!)} from now).`}
           </div>
         </div>
       )}
@@ -364,7 +421,7 @@ function ListingCard({
             type="checkbox"
             checked={ackWarning}
             onChange={(e) => setAckWarning(e.target.checked)}
-            style={{ marginTop: 2 }}
+            style={{ marginTop: 2, flexShrink: 0 }}
             aria-label="Acknowledge recovery warning"
           />
           <span>I understand the recovery date and the risk that the locker may reclaim tokens after that date.</span>
@@ -372,7 +429,7 @@ function ListingCard({
       )}
 
       {/* Actions */}
-      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" as const }}>
         {isMine ? (
           <button className="pill-btn pill-btn--red" disabled={busy} onClick={() => onCancel(listing)}>
             Cancel Listing
@@ -388,17 +445,17 @@ function ListingCard({
             onClick={() => onBuy(listing)}
             aria-label={`Buy key for ${formatAda(total)}`}
           >
-            {connected ? "Buy Key" : "Connect wallet to buy"}
+            {connected ? "Buy Key" : "Connect wallet"}
           </button>
         )}
         <a
-          href={`${EXPLORER_BASE}/transaction/${listing.utxo.input.txHash}`}
+          href={`${EXPLORER}/tx/${listing.utxo.input.txHash}`}
           target="_blank"
           rel="noopener"
           className="pill-btn"
           style={{ textDecoration: "none" }}
         >
-          Explorer
+          Explorer &rarr;
         </a>
       </div>
     </div>

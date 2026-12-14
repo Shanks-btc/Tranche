@@ -17,7 +17,7 @@ import {
 } from "@contracts-library/meshjs";
 
 import { useWallet } from "../ctx";
-import { NETWORK, NETWORK_ID, DEPLOYMENT, EXPLORER_BASE } from "../config";
+import { NETWORK, NETWORK_ID, DEPLOYMENT } from "../config";
 import { fetchAddressUtxos, chainTime } from "../koios";
 import {
   POLICY,
@@ -26,6 +26,8 @@ import {
   formatAda, formatPct, formatCountdown, assetName,
   type PlutusJson,
 } from "../lib";
+
+const EXPLORER = "https://preprod.cexplorer.io";
 
 type PositionView = {
   positionId: string;
@@ -41,10 +43,12 @@ export default function Positions() {
   const { w, busy, setBusy, showToast } = useWallet();
   const [positions, setPositions] = useState<PositionView[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
   const refresh = useCallback(async () => {
     if (!w) return;
     setLoading(true);
+    setError("");
     try {
       const vestingAddr = vestingScriptAddress(NETWORK_ID);
       const now = Date.now();
@@ -93,6 +97,7 @@ export default function Positions() {
       }
       setPositions(posViews);
     } catch (e: any) {
+      setError(e.message ?? "Failed to load positions");
       showToast("Failed to load positions: " + e.message, "error");
     }
     setLoading(false);
@@ -137,10 +142,14 @@ export default function Positions() {
       const built = await builder.build(parts, { payer: w.wallet });
       await built.sign();
       await built.submit();
-      showToast(`${burn ? "Burned" : "Claimed"}: ${built.txHash}`, "success");
+      const hash = built.txHash ?? "";
+      showToast(`${burn ? "Burned" : "Claimed"} successfully!`, "success");
+      if (hash) showToast(`Tx: ${hash.slice(0, 16)}...`, "info");
       setTimeout(refresh, 20_000);
     } catch (e: any) {
-      showToast(`${burn ? "Burn" : "Claim"} failed: ` + e.message, "error");
+      const msg = e.message ?? String(e);
+      const readable = msg.includes("user declined") ? "Transaction cancelled" : msg.length > 100 ? msg.slice(0, 100) + "..." : msg;
+      showToast(`${burn ? "Burn" : "Claim"} failed: ${readable}`, "error");
     }
     setBusy(false);
   };
@@ -176,26 +185,40 @@ export default function Positions() {
       );
       await built.sign();
       await built.submit();
-      showToast("Listed: " + built.txHash, "success");
+      showToast("Listed on market!", "success");
       setTimeout(refresh, 20_000);
     } catch (e: any) {
-      showToast("List failed: " + e.message, "error");
+      const msg = e.message ?? String(e);
+      showToast("List failed: " + (msg.length > 100 ? msg.slice(0, 100) + "..." : msg), "error");
     }
     setBusy(false);
   };
 
+  const isWrongNetwork = w && !w.address.startsWith("addr_test1");
+
   return (
     <div className="page container">
+      {isWrongNetwork && (
+        <div className="network-banner">
+          Wrong network detected. Please switch your wallet to preprod (testnet).
+        </div>
+      )}
+
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem" }}>
         <h1 className="page-title" style={{ margin: 0 }}>My Positions</h1>
-        <button className="pill-btn" onClick={refresh} disabled={busy || loading}>
-          {loading ? "Loading..." : "Refresh"}
-        </button>
+        {w && (
+          <button className="pill-btn" onClick={refresh} disabled={busy || loading}>
+            {loading ? "Loading..." : "Refresh"}
+          </button>
+        )}
       </div>
 
       {!w && (
         <div className="card" style={{ textAlign: "center", padding: "3rem" }}>
-          Connect a wallet to see your positions.
+          <p style={{ fontSize: "1.1rem", fontWeight: 500, marginBottom: "0.5rem" }}>Connect a wallet</p>
+          <p style={{ fontSize: "0.875rem", color: "var(--text)" }}>
+            Your Key NFTs will appear here after connecting.
+          </p>
         </div>
       )}
 
@@ -204,20 +227,33 @@ export default function Positions() {
           {[1, 2].map((i) => (
             <div key={i} className="card">
               <div className="skeleton" style={{ height: 20, width: "60%", marginBottom: 12 }} />
-              <div className="skeleton" style={{ height: 6, marginBottom: 12 }} />
-              <div className="skeleton" style={{ height: 16, width: "40%", marginBottom: 8 }} />
-              <div className="skeleton" style={{ height: 16, width: "50%" }} />
+              <div className="skeleton" style={{ height: 6, marginBottom: 16 }} />
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                <div className="skeleton" style={{ height: 40 }} />
+                <div className="skeleton" style={{ height: 40 }} />
+                <div className="skeleton" style={{ height: 40 }} />
+              </div>
+              <div className="skeleton" style={{ height: 36, marginTop: 16, width: "50%" }} />
             </div>
           ))}
         </div>
       )}
 
-      {w && !loading && (
+      {w && !loading && error && (
+        <div className="card" style={{ textAlign: "center", padding: "2rem", borderColor: "var(--red)" }}>
+          <p style={{ color: "var(--red)", fontWeight: 500 }}>Failed to load positions</p>
+          <p style={{ fontSize: "0.85rem", color: "var(--text)", marginTop: "0.5rem" }}>{error}</p>
+          <button className="pill-btn" style={{ marginTop: "1rem" }} onClick={refresh}>Retry</button>
+        </div>
+      )}
+
+      {w && !loading && !error && (
         <div className="grid">
           {positions.length === 0 ? (
-            <p className="empty-state">
-              No positions found. Keys appear after creating or buying a vesting position.
-            </p>
+            <div className="empty-state">
+              <p style={{ fontSize: "1.1rem", fontWeight: 500, marginBottom: "0.5rem" }}>No positions found</p>
+              <p>Key NFTs appear here after creating or buying a vesting position.</p>
+            </div>
           ) : (
             positions.map((pos) => (
               <PositionCard
@@ -253,19 +289,33 @@ function PositionCard({
   const recoveryPassed = recoveryMs <= 0;
 
   const userAssets = pos.datum.vesting.filter((v) => v.policyId !== POLICY);
+  const status = ended ? (recoveryPassed ? "Complete" : "Claimable") : "Vesting";
+  const statusColor = ended ? "var(--green)" : "var(--amber)";
 
   return (
     <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "0.5rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
         <span className="mono" style={{ color: "var(--text)" }}>
           {pos.positionId.slice(0, 12)}...
         </span>
-        <span style={{ fontSize: "0.85rem", fontWeight: 600, color: pos.pctVested >= 1 ? "var(--green)" : "var(--text-h)" }}>
-          {formatPct(pos.pctVested)}
+        <span style={{
+          padding: "0.2rem 0.6rem", borderRadius: 999,
+          fontSize: "0.6875rem", fontWeight: 600,
+          textTransform: "uppercase" as const, letterSpacing: "0.06em",
+          fontFamily: "var(--mono)",
+          background: `${statusColor}15`, color: statusColor,
+        }}>
+          {status}
         </span>
       </div>
 
-      <div className="progress-track" style={{ marginBottom: "0.75rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8rem", marginBottom: "0.3rem" }}>
+        <span style={{ color: "var(--text)" }}>Vesting progress</span>
+        <span style={{ fontWeight: 600, color: pos.pctVested >= 1 ? "var(--green)" : "var(--text-h)" }}>
+          {formatPct(pos.pctVested)}
+        </span>
+      </div>
+      <div className="progress-track" style={{ marginBottom: "1rem" }}>
         <div className="progress-fill" style={{ width: formatPct(pos.pctVested) }} />
       </div>
 
@@ -277,34 +327,34 @@ function PositionCard({
           return (
             <div key={i}>
               <div className="data-tile">
+                <span className="data-tile__label">Token</span>
+                <span className="data-tile__value" style={{ fontSize: "0.85rem" }}>
+                  {assetName(v.assetName)}
+                </span>
+              </div>
+              <div className="data-tile" style={{ marginTop: "0.4rem" }}>
                 <span className="data-tile__label">Vested</span>
-                <span className="data-tile__value">{vested.toLocaleString()}</span>
+                <span className="data-tile__value" style={{ fontSize: "0.85rem" }}>{vested.toLocaleString()}</span>
               </div>
               <div className="data-tile" style={{ marginTop: "0.4rem" }}>
                 <span className="data-tile__label">Remaining</span>
-                <span className="data-tile__value">{remaining.toLocaleString()}</span>
-              </div>
-              <div className="data-tile" style={{ marginTop: "0.4rem" }}>
-                <span className="data-tile__label">Asset</span>
-                <span className="data-tile__value" style={{ fontSize: "0.8rem" }}>
-                  {assetName(v.assetName)}
-                </span>
+                <span className="data-tile__value" style={{ fontSize: "0.85rem" }}>{remaining.toLocaleString()}</span>
               </div>
             </div>
           );
         })}
       </div>
 
-      <div style={{ fontSize: "0.8rem", color: "var(--text)", marginBottom: "0.5rem" }}>
-        <div>End: {new Date(pos.datum.endTime).toLocaleDateString()}</div>
+      <div style={{ fontSize: "0.8rem", color: "var(--text)", marginBottom: "0.75rem", display: "flex", flexDirection: "column" as const, gap: "0.2rem" }}>
+        <div>Vesting ends: {new Date(pos.datum.endTime).toLocaleDateString()}</div>
         <div>
           Recovery: {new Date(pos.datum.recoveryTime).toLocaleDateString()}
-          {!recoveryPassed && <span> ({formatCountdown(recoveryMs)})</span>}
-          {recoveryPassed && <span style={{ color: "var(--red)" }}> (passed)</span>}
+          {!recoveryPassed && <span style={{ color: "var(--text)" }}> ({formatCountdown(recoveryMs)})</span>}
+          {recoveryPassed && <span style={{ color: "var(--red)", fontWeight: 500 }}> (passed)</span>}
         </div>
       </div>
 
-      <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
+      <div style={{ display: "flex", flexWrap: "wrap" as const, gap: "0.5rem", alignItems: "center" }}>
         <button className="pill-btn" disabled={busy} onClick={() => onClaim(pos, false)}>
           Claim
         </button>
